@@ -420,15 +420,15 @@ static int connectToDaemon() {
 	_provider = [[CMIOExtensionProvider alloc] initWithSource:self clientQueue:queue];
 
 	_frontDev = [[MbeCamDeviceSource alloc]
-	    initWithName:@"MateBook E Front Camera"
-	           model:@"Huawei MateBook E 2023 HI846 (IPU6EP)"
+	    initWithName:@"Hi10 Max Front Camera"
+	           model:@"CHUWI Hi10 Max / GalaxyCore GC5035 (IPU6EP_ADLN)"
 	        deviceID:[[NSUUID alloc] initWithUUIDString:@"2F8C1A01-465D-4E23-8460-000000000001"]
 	        streamID:[[NSUUID alloc] initWithUUIDString:@"2F8C1A01-465D-4E23-8460-000000000101"]
 	           camId:mbeipu::kMbeIpuCamFront];
 
 	_rearDev = [[MbeCamDeviceSource alloc]
-	    initWithName:@"MateBook E Rear Camera"
-	           model:@"Huawei MateBook E 2023 S5K3L6 (IPU6EP)"
+	    initWithName:@"Hi10 Max Rear Camera"
+	           model:@"CHUWI Hi10 Max / GalaxyCore GC8034 (IPU6EP_ADLN)"
 	        deviceID:[[NSUUID alloc] initWithUUIDString:@"2F8C1A02-465D-4E23-5364-000000000002"]
 	        streamID:[[NSUUID alloc] initWithUUIDString:@"2F8C1A02-465D-4E23-5364-000000000202"]
 	           camId:mbeipu::kMbeIpuCamRear];
@@ -457,10 +457,10 @@ static int connectToDaemon() {
                                                                         error:(NSError * _Nullable *)outError {
 	CMIOExtensionProviderProperties *pp = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
 	if ([properties containsObject:CMIOExtensionPropertyProviderName]) {
-		pp.name = @"MateBook E 2023 IPU6EP Camera";
+		pp.name = @"Hi10 Max IPU6EP Camera";
 	}
 	if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) {
-		pp.manufacturer = @"Huawei / Intel IPU6EP (OpenSource macOS Driver)";
+		pp.manufacturer = @"CHUWI / Intel IPU6EP (OpenSource macOS Driver)";
 	}
 	return pp;
 }

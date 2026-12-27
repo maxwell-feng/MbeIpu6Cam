@@ -57,7 +57,7 @@ static void printStatus(const mbeipu::MbeIpuStatusOut &s) {
 	printf("  FW/ISYS   : bootloaderSts=0x%08x spcStatus=0x%08x syscomState=0x%08x%s\n",
 	       s.bootloaderSts, s.spcStatus, s.syscomState,
 	       (s.syscomState == 0x57A7E001u) ? " [READY]" : "");
-	printf("  Sensors   : Front(HI846)=0x%04x(%s) Rear(S5K3L6)=0x%04x(%s) auxAck=0x%02x\n",
+	printf("  Sensors   : Front(GC5035)=0x%04x(%s) Rear(GC8034)=0x%04x(%s) auxAck=0x%02x\n",
 	       s.frontChipId, s.frontOk ? "OK" : "FAIL",
 	       s.rearChipId, s.rearOk ? "OK" : "FAIL",
 	       s.rearAuxAckMask);

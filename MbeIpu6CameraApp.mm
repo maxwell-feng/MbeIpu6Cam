@@ -93,7 +93,7 @@ static bool sendAllApp(int fd, const void *buf, size_t len) {
 	                                                 NSWindowStyleMaskResizable)
 	                                        backing:NSBackingStoreBuffered
 	                                          defer:NO];
-	[_window setTitle:@"MateBook E 2023 Intel IPU6EP Camera"];
+	[_window setTitle:@"Hi10 Max Intel IPU6EP Camera"];
 	[_window setMinSize:NSMakeSize(720, 520)];
 
 	NSView *root = _window.contentView;

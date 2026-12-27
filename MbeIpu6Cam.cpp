@@ -2001,8 +2001,8 @@ void MbeIpu6Cam::formatInfo(char *buf, size_t len) {
 	snprintf(buf, len,
 	         "version=%s runDone=%d runCount=%u acpiOnly=%d\n"
 	         "ipu6: %04x:%04x subsys=%04x:%04x rev=0x%02x bar0=0x%llx(len=0x%llx) pwr=0x%08x sec=0x%08x(secure=%u) sku=0x%08x btrs=0x%08x\n"
-	         "LNK0 (Front): found=%d sta=0x%x hid=%s mod=%s csiPort=%u lanes=%u mclk=%u dsc=DSC%u i2c=I2C%d@0x%02x probed=%d chipId=0x%04x ok=%d abrt=0x%x\n"
-	         "LNK1 (Rear):  found=%d sta=0x%x hid=%s mod=%s csiPort=%u lanes=%u mclk=%u dsc=DSC%u i2c=I2C%d@0x%02x vcm=%s probed=%d chipId=0x%04x rev=0x%04x ok=%d auxAck=0x%02x abrt=0x%x\n"
+	         "LNK0 (Rear/GC8034):  found=%d sta=0x%x hid=%s mod=%s csiPort=%u lanes=%u mclk=%u dsc=DSC%u i2c=I2C%d@0x%02x probed=%d chipId=0x%04x ok=%d abrt=0x%x\n"
+	         "LNK1 (Front/GC5035): found=%d sta=0x%x hid=%s mod=%s csiPort=%u lanes=%u mclk=%u dsc=DSC%u i2c=I2C%d@0x%02x vcm=%s probed=%d chipId=0x%04x rev=0x%04x ok=%d auxAck=0x%02x abrt=0x%x\n"
 	         "DSC0: found=%d sta=0x%x imgclk=%u gpios=%u dsmClk=%d | DSC1: found=%d sta=0x%x imgclk=%u gpios=%u dsmClk=%d\n"
 	         "FLM1: found=%d sta=0x%x hid=%s i2c=I2C%d@0x%02x gpios=%u\n",
 	         kDriverVersion, fRunDone ? 1 : 0, fRunCount, fAcpiOnly ? 1 : 0,
