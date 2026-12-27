@@ -21,14 +21,16 @@ constexpr uint32_t kMbeIpuMemTypeRingBuf       = 0u;
 constexpr uint32_t kMbeIpuCtrlNoChange         = 0xFFFFFFFFu;
 
 enum MbeIpuCamId : uint32_t {
-	kMbeIpuCamFront = 0, // LNK0: HI846 (3280x2464 SGBRG10, CSI port 1, 4 lanes)
-	kMbeIpuCamRear  = 1, // LNK1: S5K3L6 (2072x1552 or 4208x3120 SGRBG10, CSI port 2, 4 lanes)
+	// Hi10 Max: LNK0 = GC8034 (rear), LNK1 = GC5035 (front). camId indexes fLnk[], so keep
+	// 0 = LNK0 / 1 = LNK1 and let the semantic Front/Rear constants carry the swap.
+	kMbeIpuCamFront = 1, // LNK1: GC5035 (2592x1944 SGRBG10, CSI port 2, 2 lanes) — front
+	kMbeIpuCamRear  = 0, // LNK0: GC8034 (3264x2448 SRGGB10, CSI port 1, 4 lanes) — rear
 };
 
 enum MbeIpuBayerOrder : uint32_t {
-	kBayerRGGB = 0,
-	kBayerGRBG = 1, // S5K3L6
-	kBayerGBRG = 2, // HI846
+	kBayerRGGB = 0, // GC8034
+	kBayerGRBG = 1, // GC5035
+	kBayerGBRG = 2, // HI846 (old)
 	kBayerBGGR = 3,
 };
 

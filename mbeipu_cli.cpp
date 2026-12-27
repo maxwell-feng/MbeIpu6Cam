@@ -64,7 +64,7 @@ static void printStatus(const mbeipu::MbeIpuStatusOut &s) {
 }
 
 static void printCaptureInfo(const mbeipu::MbeIpuCaptureInfoOut &c) {
-	printf("=== Capture Result (%s) ===\n", c.camId == mbeipu::kMbeIpuCamFront ? "Front HI846" : "Rear S5K3L6");
+	printf("=== Capture Result (%s) ===\n", c.camId == mbeipu::kMbeIpuCamFront ? "Front GC5035" : "Rear GC8034");
 	printf("  Geometry  : %ux%u stride=%u frameBytes=%u bayer=%s bpp=%u\n",
 	       c.width, c.height, c.stride, c.frameBytes, bayerName(c.bayerOrder), c.bitsPerPixel);
 	printf("  Frames    : captured=%u/%u SOF=%u EOF=%u stage=%u err=%u\n",
@@ -467,7 +467,7 @@ int main(int argc, char **argv) {
 			return 1;
 		}
 
-		const char *outPrefix = (camId == mbeipu::kMbeIpuCamFront) ? "front_hi846" : "rear_s5k3l6";
+		const char *outPrefix = (camId == mbeipu::kMbeIpuCamFront) ? "front_gc5035" : "rear_gc8034";
 		const char *fwPath    = nullptr;
 		uint32_t numFrames = 4u;
 		uint32_t exposure  = 0u;
@@ -518,7 +518,7 @@ int main(int argc, char **argv) {
 		}
 
 		printf("[CLI] Capturing %s (%u frames, fullRes=%u, exp=%u, gain=%u, vcm=%u)...\n",
-		       camId == mbeipu::kMbeIpuCamFront ? "front (HI846)" : "rear (S5K3L6)",
+		       camId == mbeipu::kMbeIpuCamFront ? "front (GC5035)" : "rear (GC8034)",
 		       numFrames, fullRes, exposure, gain, vcmPos);
 
 		uint64_t inScalars[6] = { camId, numFrames, exposure, gain, vcmPos, fullRes };

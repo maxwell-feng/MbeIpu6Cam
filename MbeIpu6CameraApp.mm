@@ -114,7 +114,7 @@ static bool sendAllApp(int fd, const void *buf, size_t len) {
 	[root addSubview:_videoView];
 
 	// Row 1: Camera selector + Resolution + Focus slider
-	_camSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"Stop", @"Front (HI846)", @"Rear (S5K3L6)"]
+	_camSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"Stop", @"Front (GC5035)", @"Rear (GC8034)"]
 	                                            trackingMode:NSSegmentSwitchTrackingSelectOne
 	                                                  target:self
 	                                                  action:@selector(onCamChanged:)];

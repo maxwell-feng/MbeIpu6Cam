@@ -123,7 +123,9 @@ static int connectToDaemon() {
 
 	NSMutableArray<CMIOExtensionStreamFormat *> *fmts = [NSMutableArray arrayWithCapacity:2];
 	const int32_t dims[2][2] = { { 1280, 720 }, { 1920, 1080 } };
-	CMTime dur30 = CMTimeMake(1, 30);
+	// Hi10 Max: front GC5035 ~30 fps, rear GC8034 ~24 fps
+	const int32_t fps = (_camId == mbeipu::kMbeIpuCamFront) ? 30 : 24;
+	CMTime dur30 = CMTimeMake(1, fps);
 	NSDictionary *durDict = CFBridgingRelease(CMTimeCopyAsDictionary(dur30, kCFAllocatorDefault));
 
 	for (int i = 0; i < 2; ++i) {
@@ -195,7 +197,7 @@ static int connectToDaemon() {
 		sp.activeFormatIndex = @(_activeFormatIdx);
 	}
 	if ([properties containsObject:CMIOExtensionPropertyStreamFrameDuration]) {
-		CMTime dur = CMTimeMake(1, 30);
+		CMTime dur = CMTimeMake(1, (_camId == mbeipu::kMbeIpuCamFront) ? 30 : 24);
 		sp.frameDuration = CFBridgingRelease(CMTimeCopyAsDictionary(dur, kCFAllocatorDefault));
 	}
 	return sp;
@@ -300,7 +302,7 @@ static int connectToDaemon() {
 			if (fmtDesc) {
 				CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
 				CMSampleTimingInfo timing = {
-					.duration              = CMTimeMake(1, 30),
+					.duration              = CMTimeMake(1, (camId == mbeipu::kMbeIpuCamFront) ? 30 : 24),
 					.presentationTimeStamp = now,
 					.decodeTimeStamp       = kCMTimeInvalid,
 				};

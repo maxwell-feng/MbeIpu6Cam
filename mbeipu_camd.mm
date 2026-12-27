@@ -875,21 +875,23 @@ private:
 
 	void resetAeAwb(uint32_t camId) {
 		if (camId == mbeipu::kMbeIpuCamFront) {
-			fCurExp   = 1800.0f;
-			fCurGain  = 48.0f;
-			fMaxExp   = 2510.0f;
-			fMinExp   = 20.0f;
-			fMinGain  = 0.0f;
-			fMaxGain  = 220.0f;
+			// Front: GC5035 (analog gain 0x100..0x1000 = 1.0x..16x, exposure 4..1992)
+			fCurExp   = 600.0f;
+			fCurGain  = 256.0f;
+			fMaxExp   = 1992.0f;
+			fMinExp   = 16.0f;
+			fMinGain  = 256.0f;
+			fMaxGain  = 4096.0f;
 			fGainR    = 1.65f;
 			fGainB    = 1.35f;
 		} else {
-			fCurExp   = 1600.0f;
-			fCurGain  = 128.0f;
-			fMaxExp   = 3200.0f;
+			// Rear: GC8034 (analog gain index 0..6 = 1.0x..7.66x, exposure 4..2492 step 2)
+			fCurExp   = 1400.0f;
+			fCurGain  = 0.0f;
+			fMaxExp   = 2492.0f;
 			fMinExp   = 16.0f;
-			fMinGain  = 32.0f;
-			fMaxGain  = 448.0f;
+			fMinGain  = 0.0f;
+			fMaxGain  = 6.0f;
 			fGainR    = 1.85f;
 			fGainB    = 1.38f;
 		}
@@ -930,31 +932,39 @@ private:
 		}
 
 		if (camId == mbeipu::kMbeIpuCamFront) {
-			// HI846 analog gain formula: gainMultiplier = 1 + analogGain / 16.0
-			float gMult = 1.0f + fCurGain / 16.0f;
+			// GC5035: analog gain code 0x100..0x1000 (linear = aGain/256)
+			float gMult = fCurGain / 256.0f;
 			float total = fCurExp * gMult * ratio;
 			if (total <= fMaxExp) {
 				fCurExp  = clampf(total, fMinExp, fMaxExp);
-				fCurGain = 0.0f;
+				fCurGain = 256.0f;
 			} else {
 				fCurExp  = fMaxExp;
-				float ng = (total / fMaxExp - 1.0f) * 16.0f;
+				float ng = (total / fMaxExp) * 256.0f;
 				fCurGain = clampf(ng, fMinGain, fMaxGain);
 			}
 			fDrv.setControls(static_cast<uint32_t>(fCurExp + 0.5f),
 			                 static_cast<uint32_t>(fCurGain + 0.5f),
 			                 mbeipu::kMbeIpuCtrlNoChange);
 		} else {
-			// S5K3L6 analog gain: 32 = 1.0x
-			float gMult = fCurGain / 32.0f;
+			// GC8034: analog gain index 0..6 (1.0x..7.66x)
+			static const float kGainTab[7] = { 1.0f, 1.375f, 1.95f, 2.7f, 3.8f, 5.4f, 7.66f };
+			int gi = static_cast<int>(fCurGain + 0.5f);
+			if (gi < 0) gi = 0;
+			if (gi > 6) gi = 6;
+			float gMult = kGainTab[gi];
 			float total = fCurExp * gMult * ratio;
 			if (total <= fMaxExp) {
 				fCurExp  = clampf(total, fMinExp, fMaxExp);
-				fCurGain = 32.0f;
+				fCurGain = static_cast<float>(gi);
 			} else {
 				fCurExp  = fMaxExp;
-				float ng = (total / fMaxExp) * 32.0f;
-				fCurGain = clampf(ng, fMinGain, fMaxGain);
+				float need = total / fMaxExp;
+				int ng = 6;
+				for (int i = 0; i <= 6; ++i) {
+					if (kGainTab[i] >= need) { ng = i; break; }
+				}
+				fCurGain = static_cast<float>(ng);
 			}
 			uint32_t vcmArg = mbeipu::kMbeIpuCtrlNoChange;
 			if (fVcmDirty.exchange(false)) {

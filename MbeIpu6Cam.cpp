@@ -2045,11 +2045,11 @@ IOReturn MbeIpu6Cam::ucGetStatus(mbeipu::MbeIpuStatusOut *out) {
 	memset(out, 0, sizeof(*out));
 	IOLockLock(fLock);
 	fFw.fillStatus(out);
-	out->frontChipId    = fLnk[0].chipId;
-	out->rearChipId     = fLnk[1].chipId;
-	out->frontOk        = fLnk[0].chipIdOk ? 1u : 0u;
-	out->rearOk         = fLnk[1].chipIdOk ? 1u : 0u;
-	out->rearAuxAckMask = fLnk[1].auxAckMask;
+	out->frontChipId    = fLnk[mbeipu::kMbeIpuCamFront].chipId;
+	out->rearChipId     = fLnk[mbeipu::kMbeIpuCamRear].chipId;
+	out->frontOk        = fLnk[mbeipu::kMbeIpuCamFront].chipIdOk ? 1u : 0u;
+	out->rearOk         = fLnk[mbeipu::kMbeIpuCamRear].chipIdOk ? 1u : 0u;
+	out->rearAuxAckMask = fLnk[mbeipu::kMbeIpuCamRear].auxAckMask;
 	out->streamActive   = fLiveActive ? 1u : 0u;
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
