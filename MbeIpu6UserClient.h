@@ -24,12 +24,12 @@ enum MbeIpuCamId : uint32_t {
 	// Hi10 Max: LNK0 = GC8034 (rear), LNK1 = GC5035 (front). camId indexes fLnk[], so keep
 	// 0 = LNK0 / 1 = LNK1 and let the semantic Front/Rear constants carry the swap.
 	kMbeIpuCamFront = 1, // LNK1: GC5035 (2592x1944 SGRBG10, CSI port 2, 2 lanes) — front
-	kMbeIpuCamRear  = 0, // LNK0: GC8034 (3264x2448 SRGGB10, CSI port 1, 4 lanes) — rear
+	kMbeIpuCamRear  = 0, // LNK0: GC8034 (3264x2448, CSI port 1, 4 lanes) — rear; Windows reports GRBG
 };
 
 enum MbeIpuBayerOrder : uint32_t {
-	kBayerRGGB = 0, // GC8034
-	kBayerGRBG = 1, // GC5035
+	kBayerRGGB = 0, // manual override (debug.mbeipu.bayer=0)
+	kBayerGRBG = 1, // GC5035 & GC8034 (Windows graph_settings bayer_order=GRBG)
 	kBayerGBRG = 2, // HI846 (old)
 	kBayerBGGR = 3,
 };

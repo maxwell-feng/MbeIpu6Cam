@@ -891,6 +891,8 @@ OSDefineMetaClassAndStructors(MbeIpu6Cam, IOService)
 OSDefineMetaClassAndStructors(MbeIpu6UserClient, IOUserClient)
 
 static MbeIpu6Cam *gIpuInst = nullptr;
+// -1 = auto (per sensor); 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
+static int gMbeBayerOverride = -1;
 
 // ---- sysctl handlers ----
 static int sysctlIpuInfo(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -947,6 +949,14 @@ static int sysctlIpuReprobe(struct sysctl_oid *oidp, void *, int, struct sysctl_
 	return 0;
 }
 
+static int sysctlIpuBayer(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int val = gMbeBayerOverride;
+	const int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val >= -1 && val <= 3) gMbeBayerOverride = val;
+	return 0;
+}
+
 SYSCTL_NODE(_debug, OID_AUTO, mbeipu, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Huawei MateBook E 2023 Intel IPU6EP Camera Driver");
 SYSCTL_PROC(_debug_mbeipu, OID_AUTO, info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -959,6 +969,8 @@ SYSCTL_PROC(_debug_mbeipu, OID_AUTO, fw, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_L
             nullptr, 0, sysctlIpuFw, "A", "Phase 2A CPD/CSE Auth/MMU/ISYS SYSCOM trace");
 SYSCTL_PROC(_debug_mbeipu, OID_AUTO, reprobe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlIpuReprobe, "I", "Write 1 to re-run Phase 1 sensor probe");
+SYSCTL_PROC(_debug_mbeipu, OID_AUTO, bayer, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlIpuBayer, "I", "Override Bayer order (-1=auto, 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR)");
 
 // ---- Lifecycle ----
 bool MbeIpu6Cam::init(OSDictionary *dict) {
@@ -1038,6 +1050,7 @@ bool MbeIpu6Cam::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_mbeipu_probe);
 	sysctl_register_oid(&sysctl__debug_mbeipu_fw);
 	sysctl_register_oid(&sysctl__debug_mbeipu_reprobe);
+	sysctl_register_oid(&sysctl__debug_mbeipu_bayer);
 
 	setProperty("MbeIpu6Phase", "Phase3-LiveStream+ZeroCopyRing");
 	setProperty("MbeIpu6Version", kDriverVersion);
@@ -1081,6 +1094,7 @@ void MbeIpu6Cam::stop(IOService *provider) {
 		thread_call_cancel_wait(fWorker);
 	}
 	if (gIpuInst == this) {
+		sysctl_unregister_oid(&sysctl__debug_mbeipu_bayer);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_reprobe);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_fw);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_probe);
@@ -2445,7 +2459,7 @@ IOReturn MbeIpu6Cam::ucCaptureFrame(uint32_t camId, uint32_t numFrames, uint32_t
 	if (strEq(lnk.hid, "GCTI8034")) {
 		width           = 3264u;
 		height          = 2448u;
-		out->bayerOrder = mbeipu::kBayerRGGB;
+		out->bayerOrder = mbeipu::kBayerGRBG; // Windows graph_settings bayer_order=GRBG
 	} else if (strEq(lnk.hid, "GCTI5035")) {
 		width           = 2592u;
 		height          = 1944u;
@@ -2458,6 +2472,9 @@ IOReturn MbeIpu6Cam::ucCaptureFrame(uint32_t camId, uint32_t numFrames, uint32_t
 		width           = fullRes ? 4208u : 2072u;
 		height          = fullRes ? 3120u : 1552u;
 		out->bayerOrder = mbeipu::kBayerGRBG;
+	}
+	if (gMbeBayerOverride >= 0 && gMbeBayerOverride <= 3) {
+		out->bayerOrder = static_cast<uint32_t>(gMbeBayerOverride);
 	}
 
 	DwI2cSession i2c;
@@ -2607,7 +2624,7 @@ IOReturn MbeIpu6Cam::ucStreamStart(MbeIpu6UserClient *client, uint32_t camId, ui
 	if (strEq(lnk.hid, "GCTI8034")) {
 		width           = 3264u;
 		height          = 2448u;
-		out->bayerOrder = mbeipu::kBayerRGGB;
+		out->bayerOrder = mbeipu::kBayerGRBG; // Windows graph_settings bayer_order=GRBG
 	} else if (strEq(lnk.hid, "GCTI5035")) {
 		width           = 2592u;
 		height          = 1944u;
@@ -2620,6 +2637,9 @@ IOReturn MbeIpu6Cam::ucStreamStart(MbeIpu6UserClient *client, uint32_t camId, ui
 		width           = fullRes ? 4208u : 2072u;
 		height          = fullRes ? 3120u : 1552u;
 		out->bayerOrder = mbeipu::kBayerGRBG;
+	}
+	if (gMbeBayerOverride >= 0 && gMbeBayerOverride <= 3) {
+		out->bayerOrder = static_cast<uint32_t>(gMbeBayerOverride);
 	}
 
 	if (!fLiveI2c.openBus(busIdx, nullptr)) {
