@@ -1,7 +1,7 @@
 #!/bin/bash
 # Huawei MateBook E 2023 (DRR-WXX) Intel IPU6EP Camera Installer
 # Installs/updates:
-#  1. /Library/Application Support/MbeIpu6Cam/{mbeipu_camd,mbeipu_cli,ipu6ep_fw.bin}
+#  1. /Library/Application Support/MbeIpu6Cam/{mbeipu_camd,mbeipu_cli,ipu6epadln_fw.bin}
 #  2. /Library/LaunchDaemons/org.matebooke.mbeipu.camd.plist (Metal 2 SoftISP daemon)
 #  3. /Applications/MbeIpu6Camera.app (Host app + native CMIOExtension camera extension)
 
@@ -26,7 +26,7 @@ find_item() {
 
 CAMD_SRC="$(find_item mbeipu_camd || true)"
 CLI_SRC="$(find_item mbeipu_cli || true)"
-FW_SRC="$(find_item ipu6ep_fw.bin || true)"
+FW_SRC="$(find_item ipu6epadln_fw.bin || true)"
 APP_SRC="$(find_item MbeIpu6Camera.app || true)"
 
 echo "================================================================"
@@ -34,7 +34,7 @@ echo " Huawei MateBook E 2023 Intel IPU6EP Camera Installer (v0.4.0)"
 echo "================================================================"
 echo "mbeipu_camd : ${CAMD_SRC:-NOT FOUND}"
 echo "mbeipu_cli  : ${CLI_SRC:-NOT FOUND}"
-echo "ipu6ep_fw   : ${FW_SRC:-NOT FOUND}"
+echo "ipu6epadln_fw: ${FW_SRC:-NOT FOUND}"
 echo "App bundle  : ${APP_SRC:-NOT FOUND}"
 echo ""
 
@@ -61,14 +61,14 @@ killall MbeIpu6Camera 2>/dev/null || true
 sudo launchctl bootout system "$PLIST_PATH" 2>/dev/null || true
 sudo killall mbeipu_camd 2>/dev/null || true
 
-echo "[2/5] Installing mbeipu_camd & ipu6ep_fw.bin to $SUPPORT_DIR ..."
+echo "[2/5] Installing mbeipu_camd & ipu6epadln_fw.bin to $SUPPORT_DIR ..."
 sudo mkdir -p "$SUPPORT_DIR"
 sudo cp -f "$CAMD_SRC" "$SUPPORT_DIR/mbeipu_camd"
 [ -n "$CLI_SRC" ] && sudo cp -f "$CLI_SRC" "$SUPPORT_DIR/mbeipu_cli"
-sudo cp -f "$FW_SRC" "$SUPPORT_DIR/ipu6ep_fw.bin"
+sudo cp -f "$FW_SRC" "$SUPPORT_DIR/ipu6epadln_fw.bin"
 sudo chmod 755 "$SUPPORT_DIR/mbeipu_camd"
 [ -n "$CLI_SRC" ] && sudo chmod 755 "$SUPPORT_DIR/mbeipu_cli"
-sudo chmod 644 "$SUPPORT_DIR/ipu6ep_fw.bin"
+sudo chmod 644 "$SUPPORT_DIR/ipu6epadln_fw.bin"
 sudo xattr -cr "$SUPPORT_DIR" 2>/dev/null || true
 
 echo "[3/5] Installing & starting LaunchDaemon ($PLIST_PATH)..."
@@ -83,7 +83,7 @@ sudo tee "$PLIST_PATH" >/dev/null <<'EOF'
     <array>
         <string>/Library/Application Support/MbeIpu6Cam/mbeipu_camd</string>
         <string>--fw</string>
-        <string>/Library/Application Support/MbeIpu6Cam/ipu6ep_fw.bin</string>
+        <string>/Library/Application Support/MbeIpu6Cam/ipu6epadln_fw.bin</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

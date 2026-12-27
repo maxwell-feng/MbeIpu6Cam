@@ -497,16 +497,16 @@ constexpr uint32_t kIcStatusRfne           = (1u << 3);
 constexpr uint32_t kIcStatusMstAct         = (1u << 5);
 constexpr uint32_t kIcIntrTxAbrt           = (1u << 6);
 
-// Intel Alder Lake-P LPSS I2C PCI Device IDs (VID = 0x8086)
+// Intel Alder Lake-N LPSS I2C PCI Device IDs (VID = 0x8086) — Hi10 Max (N100)
 constexpr uint16_t kAdlI2cDid[8] = {
-	0x51E8u, // I2C0 (00:15.0) - Audio FS2119 (do not disturb!)
-	0x51E9u, // I2C1 (00:15.1)
-	0x51EAu, // I2C2 (00:15.2)
-	0x51EBu, // I2C3 (00:15.3)
-	0x51C5u, // I2C4 (00:19.0)
-	0x51C6u, // I2C5 (00:19.1)
-	0x51D8u, // I2C6 (00:10.0)
-	0x51D9u, // I2C7 (00:10.1)
+	0x54E8u, // I2C0 (00:15.0) - Audio FS2119 (do not disturb!)
+	0x54E9u, // I2C1 (00:15.1) - GCTI8034 (rear GC8034)
+	0x54EAu, // I2C2 (00:15.2) - ILITEK touchscreen
+	0x54EBu, // I2C3 (00:15.3)
+	0x54C5u, // I2C4 (00:19.0)
+	0x54C6u, // I2C5 (00:19.1) - GCTI5035 (front GC5035)
+	0x54D8u, // I2C6
+	0x54D9u, // I2C7
 };
 
 // ---- INT3472 Discrete Control Logic Definitions ----

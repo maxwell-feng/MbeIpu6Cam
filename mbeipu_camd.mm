@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // mbeipu_camd.mm — Root daemon for Huawei MateBook E 2023 Intel IPU6EP Camera Stack (Phase 3).
 //  - Connects to MbeIpu6Cam.kext (v0.4.0) via IOUserClient & zero-copy IOConnectMapMemory
-//  - Authenticates ipu6ep_fw.bin once on startup
+//  - Authenticates ipu6epadln_fw.bin once on startup
 //  - Runs real-time Metal 2 Compute Shader SoftISP (Malvar-He-Cutler 5x5 Debayer + BLC +
 //    smooth Gray-World AWB + 3x3 CCM + sRGB + BT.709 NV12 720p/1080p) with CPU fallback
 //  - Runs closed-loop AE/AGC updating sensor exposure & gain live over I2C
@@ -1169,8 +1169,8 @@ int main(int argc, char **argv) {
 			fwPath = argv[++i];
 		}
 	}
-	if (access(fwPath, R_OK) != 0 && access("ipu6ep_fw.bin", R_OK) == 0) {
-		fwPath = "ipu6ep_fw.bin";
+	if (access(fwPath, R_OK) != 0 && access("ipu6epadln_fw.bin", R_OK) == 0) {
+		fwPath = "ipu6epadln_fw.bin";
 	}
 
 	CamDaemon daemon;

@@ -163,7 +163,7 @@ def main():
                 "CFBundleIdentifier": IDENT,
                 "IOClass": "MbeIpu6Cam",
                 "IOProviderClass": "IOPCIDevice",
-                "IOPCIMatch": "0x465d8086",
+                "IOPCIMatch": "0x462e8086",
                 "IOProbeScore": 1000,
             }
         },
@@ -309,9 +309,9 @@ def main():
             dst_b = RELEASE_DIR / bname
             shutil.copy2(out / bname, dst_b)
             synced.append(str(dst_b))
-        fw_src = HERE / "firmware/ipu6ep_fw.bin"
+        fw_src = HERE / "firmware/ipu6epadln_fw.bin"
         if fw_src.is_file():
-            dst_fw = RELEASE_DIR / "ipu6ep_fw.bin"
+            dst_fw = RELEASE_DIR / "ipu6epadln_fw.bin"
             shutil.copy2(fw_src, dst_fw)
             synced.append(str(dst_fw))
 
@@ -325,9 +325,9 @@ def main():
             shutil.copytree(out / dname, stage / dname)
         for bname in ("mbeipu_cli", "mbeipu_camd"):
             shutil.copy2(out / bname, stage / bname)
-        fw_src = HERE / "firmware/ipu6ep_fw.bin"
+        fw_src = HERE / "firmware/ipu6epadln_fw.bin"
         if fw_src.is_file():
-            shutil.copy2(fw_src, stage / "ipu6ep_fw.bin")
+            shutil.copy2(fw_src, stage / "ipu6epadln_fw.bin")
         scripts_dir = HERE / "scripts"
         if scripts_dir.is_dir():
             for sc in sorted(scripts_dir.glob("*.command")):

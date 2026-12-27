@@ -12,7 +12,7 @@ namespace mbeipu {
 // Placed under /var/run so sandboxed CMIOExtension can connect via (allow network-outbound (subpath "/private/var/run"))
 static constexpr const char *kMbeCamSocketPath = "/var/run/mbeipu_camd.sock";
 static constexpr const char *kMbeCamSupportDir = "/Library/Application Support/MbeIpu6Cam";
-static constexpr const char *kMbeCamFwPath     = "/Library/Application Support/MbeIpu6Cam/ipu6ep_fw.bin";
+static constexpr const char *kMbeCamFwPath     = "/Library/Application Support/MbeIpu6Cam/ipu6epadln_fw.bin";
 
 static constexpr uint32_t kMbeCamCmdMagic   = 0x4D42434Du; // 'MBCM'
 static constexpr uint32_t kMbeCamFrameMagic = 0x4D424652u; // 'MBFR'

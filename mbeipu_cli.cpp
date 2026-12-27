@@ -347,9 +347,9 @@ static bool debayerToPpm(const uint8_t *raw, uint32_t width, uint32_t height,
 
 static const char *resolveFwPath(const char *explicitPath) {
 	if (explicitPath && explicitPath[0] != '\0') return explicitPath;
-	if (access("ipu6ep_fw.bin", R_OK) == 0) return "ipu6ep_fw.bin";
-	if (access("firmware/ipu6ep_fw.bin", R_OK) == 0) return "firmware/ipu6ep_fw.bin";
-	return "ipu6ep_fw.bin";
+	if (access("ipu6epadln_fw.bin", R_OK) == 0) return "ipu6epadln_fw.bin";
+	if (access("firmware/ipu6epadln_fw.bin", R_OK) == 0) return "firmware/ipu6epadln_fw.bin";
+	return "ipu6epadln_fw.bin";
 }
 
 static void usage(const char *prog) {
