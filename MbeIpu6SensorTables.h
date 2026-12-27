@@ -17,6 +17,13 @@ struct SensorReg {
 	uint16_t delayUs; // optional post-write delay in microseconds
 };
 
+// GalaxyCore GC5035/GC8034 register entry: 8-bit register address, 1- or 2-byte value
+struct GcReg {
+	uint8_t  addr;
+	uint16_t val;
+	uint8_t  size;    // 1 or 2 bytes (big-endian)
+};
+
 struct PhyReg {
 	uint32_t reg;
 	uint32_t val;

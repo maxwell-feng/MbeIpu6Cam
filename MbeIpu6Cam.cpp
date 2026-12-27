@@ -36,6 +36,7 @@
 #include "MbeIpu6Fw.h"
 #include "MbeIpu6Regs.h"
 #include "MbeIpu6SensorTables.h"
+#include "MbeIpu6GcTables.h"
 #include "MbeIpu6UserClient.h"
 
 #define CLOG(fmt, ...) IOLog("MbeIpu6Cam: " fmt "\n", ##__VA_ARGS__)
@@ -673,6 +674,85 @@ struct DwI2cSession {
 			}
 			if (r.delayUs > 0) {
 				IODelay(r.delayUs);
+			}
+		}
+		dwDisable();
+		return true;
+	}
+
+	// 8-bit register address read (GC5035/GC8034)
+	bool readReg8(uint8_t addr7, uint8_t reg, uint8_t *rxBuf, size_t rxLen, bool fastMode = true) {
+		if (!active || !rxBuf || rxLen == 0 || rxLen > 8) return false;
+		if (!dwConfigure(addr7, fastMode)) return false;
+		mmioWrite32(base, mbeipu::kIcDataCmd, reg);
+		for (size_t i = 0; i < rxLen; ++i) {
+			uint32_t cmd = mbeipu::kIcCmdRead;
+			if (i == 0) cmd |= mbeipu::kIcCmdRestart;
+			if (i + 1 == rxLen) cmd |= mbeipu::kIcCmdStop;
+			mmioWrite32(base, mbeipu::kIcDataCmd, cmd);
+		}
+		for (size_t idx = 0; idx < rxLen; ++idx) {
+			bool got = false;
+			for (int t = 0; t < 5000; ++t) {
+				if (mmioRead32(base, mbeipu::kIcRawIntrStat) & mbeipu::kIcIntrTxAbrt) {
+					lastTxAbrt = mmioRead32(base, mbeipu::kIcTxAbrtSource);
+					(void)mmioRead32(base, mbeipu::kIcClrTxAbrt);
+					dwDisable();
+					return false;
+				}
+				if (mmioRead32(base, mbeipu::kIcStatus) & mbeipu::kIcStatusRfne) {
+					rxBuf[idx] = static_cast<uint8_t>(mmioRead32(base, mbeipu::kIcDataCmd) & 0xFFu);
+					got = true;
+					break;
+				}
+				IODelay(10);
+			}
+			if (!got) {
+				lastTxAbrt = 0xDEAD0002u;
+				dwDisable();
+				return false;
+			}
+		}
+		const bool ok = waitIdle();
+		dwDisable();
+		return ok;
+	}
+
+	// 8-bit register address write (GC5035/GC8034)
+	bool writeReg8(uint8_t addr7, uint8_t reg, uint16_t val, uint8_t valSize, bool fastMode = true) {
+		uint8_t tx[3];
+		tx[0] = reg;
+		size_t len = 2u;
+		if (valSize == 1u) {
+			tx[1] = static_cast<uint8_t>(val & 0xFFu);
+		} else {
+			tx[1] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+			tx[2] = static_cast<uint8_t>(val & 0xFFu);
+			len = 3u;
+		}
+		return writeBytes(addr7, tx, len, fastMode);
+	}
+
+	bool writeGcTable(uint8_t addr7, const mbeipu::GcReg *regs, size_t count,
+	                  uint32_t *failedIdx = nullptr, bool fastMode = true) {
+		if (!active || !regs || count == 0) return false;
+		if (!dwConfigure(addr7, fastMode)) {
+			if (failedIdx) *failedIdx = 0;
+			return false;
+		}
+		for (size_t i = 0; i < count; ++i) {
+			const mbeipu::GcReg &r = regs[i];
+			mmioWrite32(base, mbeipu::kIcDataCmd, r.addr);
+			if (r.size == 1u) {
+				mmioWrite32(base, mbeipu::kIcDataCmd, (static_cast<uint32_t>(r.val) & 0xFFu) | mbeipu::kIcCmdStop);
+			} else {
+				mmioWrite32(base, mbeipu::kIcDataCmd, (static_cast<uint32_t>(r.val) >> 8) & 0xFFu);
+				mmioWrite32(base, mbeipu::kIcDataCmd, (static_cast<uint32_t>(r.val) & 0xFFu) | mbeipu::kIcCmdStop);
+			}
+			if (!waitIdle()) {
+				dwDisable();
+				if (failedIdx) *failedIdx = static_cast<uint32_t>(i);
+				return false;
 			}
 		}
 		dwDisable();
@@ -1709,8 +1789,48 @@ void MbeIpu6Cam::probeSingleCameraLocked(ParsedLink *lnk) {
 
 	const bool isHi846  = strEq(lnk->hid, "HYV0846");
 	const bool isS5k3l6 = strEq(lnk->hid, "SSE5364");
+	const bool isGc5035 = strEq(lnk->hid, "GCTI5035");
+	const bool isGc8034 = strEq(lnk->hid, "GCTI8034");
 
-	if (isHi846) {
+	if (isGc5035) {
+		uint8_t h = 0, l = 0;
+		bool okH = i2c.readReg8(sensorAddr, mbeipu::kGcRegChipIdH, &h, 1, true);
+		bool okL = okH && i2c.readReg8(sensorAddr, mbeipu::kGcRegChipIdL, &l, 1, true);
+		if (!okL) {
+			fProbeLog.appendf("  GC5035 400kHz failed (abrt=0x%x), retrying 100kHz...\n", i2c.lastTxAbrt);
+			okH = i2c.readReg8(sensorAddr, mbeipu::kGcRegChipIdH, &h, 1, false);
+			okL = okH && i2c.readReg8(sensorAddr, mbeipu::kGcRegChipIdL, &l, 1, false);
+		}
+		lnk->lastTxAbrt = i2c.lastTxAbrt;
+		if (okL) {
+			lnk->chipId   = static_cast<uint16_t>((static_cast<uint16_t>(h) << 8) | l);
+			lnk->chipIdOk = (lnk->chipId == mbeipu::kGc5035ExpectedChipId);
+			fProbeLog.appendf("  [GC5035 @ I2C%d 0x%02x] ChipID=0x%04x (h=0x%02x l=0x%02x) -> %s\n",
+			                  busIdx, sensorAddr, lnk->chipId, h, l,
+			                  lnk->chipIdOk ? "PASS (MATCH 0x5035)" : "MISMATCH");
+		} else {
+			fProbeLog.appendf("  [GC5035 @ I2C%d 0x%02x] READ FAILED (okH=%d okL=%d abrt=0x%x)\n",
+			                  busIdx, sensorAddr, okH ? 1 : 0, okL ? 1 : 0, lnk->lastTxAbrt);
+		}
+	} else if (isGc8034) {
+		uint8_t idBuf[2] = { 0, 0 };
+		bool okId = i2c.readReg8(sensorAddr, mbeipu::kGcRegChipIdH, idBuf, 2, true);
+		if (!okId) {
+			fProbeLog.appendf("  GC8034 400kHz failed (abrt=0x%x), retrying 100kHz...\n", i2c.lastTxAbrt);
+			okId = i2c.readReg8(sensorAddr, mbeipu::kGcRegChipIdH, idBuf, 2, false);
+		}
+		lnk->lastTxAbrt = i2c.lastTxAbrt;
+		if (okId) {
+			lnk->chipId   = static_cast<uint16_t>((static_cast<uint16_t>(idBuf[0]) << 8) | idBuf[1]);
+			lnk->chipIdOk = (lnk->chipId == mbeipu::kGc8034ExpectedChipId);
+			fProbeLog.appendf("  [GC8034 @ I2C%d 0x%02x] ChipID=0x%04x -> %s\n",
+			                  busIdx, sensorAddr, lnk->chipId,
+			                  lnk->chipIdOk ? "PASS (MATCH 0x8044)" : "MISMATCH");
+		} else {
+			fProbeLog.appendf("  [GC8034 @ I2C%d 0x%02x] READ FAILED (abrt=0x%x)\n",
+			                  busIdx, sensorAddr, lnk->lastTxAbrt);
+		}
+	} else if (isHi846) {
 		uint8_t lo = 0, hi = 0;
 		bool okLo = i2c.readReg16(sensorAddr, mbeipu::kHi846RegChipIdL, &lo, 1, true);
 		bool okHi = okLo && i2c.readReg16(sensorAddr, mbeipu::kHi846RegChipIdH, &hi, 1, true);
@@ -2022,6 +2142,92 @@ bool MbeIpu6Cam::initSensorForCaptureLocked(DwI2cSession *i2c, uint32_t camId, u
 	mbeipu::FwLogBuf *log = fFw.logBuf();
 	uint32_t failIdx = 0;
 
+	if (strEq(fLnk[camId].hid, "GCTI8034")) {
+		// Rear: GalaxyCore GC8034 (3264x2448 @24fps, 4 lanes, MCLK 19.2 MHz)
+		if (!i2c->writeGcTable(sensorAddr, mbeipu::kGc8034Init,
+		                       sizeof(mbeipu::kGc8034Init) / sizeof(mbeipu::kGc8034Init[0]), &failIdx)) {
+			log->appendf("  [SENSOR GC8034] init table failed at idx=%u (abrt=0x%x)\n",
+			             failIdx, i2c->lastTxAbrt);
+			return false;
+		}
+		// Geometry: 3264x2448 crop (Linux gc8034_write_geometry, crop left=8 top=52)
+		bool ok = i2c->writeReg8(sensorAddr, 0xFE, 0x00, 1) &&
+		          i2c->writeReg8(sensorAddr, 0x09, static_cast<uint16_t>(52 + 6), 2) &&
+		          i2c->writeReg8(sensorAddr, 0x0B, 4, 2) &&
+		          i2c->writeReg8(sensorAddr, 0x0D, static_cast<uint16_t>(2448 + 16), 2) &&
+		          i2c->writeReg8(sensorAddr, 0x0F, 3284, 2) &&
+		          i2c->writeReg8(sensorAddr, 0x91, 8, 2) &&
+		          i2c->writeReg8(sensorAddr, 0x93, 8 + 1, 2) &&
+		          i2c->writeReg8(sensorAddr, 0x95, 2448, 2) &&
+		          i2c->writeReg8(sensorAddr, 0x97, 3264, 2);
+		const uint8_t lineBytes[3] = { 0x12, 0xF0, 0x0F }; // 3264*5/4 = 4080, LE
+		ok = ok && i2c->writeReg8(sensorAddr, 0xFE, 0x03, 1) &&
+		          i2c->writeBytes(sensorAddr, lineBytes, 3) &&
+		          i2c->writeReg8(sensorAddr, 0xFE, 0x00, 1);
+		uint32_t expVal = exposure ? exposure : 2246u;
+		expVal &= ~1u;
+		if (expVal < 4u) expVal = 4u;
+		if (expVal > 2448u + 48u - 4u) expVal = 2448u + 48u - 4u;
+		const uint16_t blankingReg = static_cast<uint16_t>(48u - 36u);
+		uint32_t gainIdx = gain;
+		if (gainIdx > 6u) gainIdx = 6u;
+		ok = ok && i2c->writeReg8(sensorAddr, 0x03, static_cast<uint16_t>(expVal), 2) &&
+		          i2c->writeReg8(sensorAddr, 0x07, blankingReg, 2) &&
+		          i2c->writeReg8(sensorAddr, 0xB1, 0x0100u, 2) &&
+		          i2c->writeReg8(sensorAddr, 0xB6, static_cast<uint16_t>(gainIdx), 1);
+		if (ok) {
+			for (size_t k = 0; k < sizeof(mbeipu::kGc8034AgcBiasRegs); ++k)
+				ok = ok && i2c->writeReg8(sensorAddr, mbeipu::kGc8034AgcBiasRegs[k],
+				                          mbeipu::kGc8034AgcBias[gainIdx][k], 1);
+		}
+		log->appendf("  [SENSOR GC8034] init+3264x2448 OK=%d (exp=%u vblank=48 gainIdx=%u abrt=0x%x)\n",
+		             ok ? 1 : 0, expVal, gainIdx, i2c->lastTxAbrt);
+		if (!ok) return false;
+		if (vcmAddr != 0) {
+			const uint32_t pos = vcmPos ? vcmPos : 350u;
+			const uint16_t w = static_cast<uint16_t>((pos > 1023u ? 1023u : pos) << 4);
+			const uint8_t b[2] = { static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w & 0xFFu) };
+			const bool vcmOk = i2c->writeBytes(vcmAddr, b, 2u);
+			if (vcmOk) IOSleep(15);
+			log->appendf("  [VCM DW9714@0x%02x] pos=%u -> %s\n", vcmAddr, pos, vcmOk ? "OK" : "FAIL");
+		}
+		return true;
+	}
+	if (strEq(fLnk[camId].hid, "GCTI5035")) {
+		// Front: GalaxyCore GC5035 (2592x1944 @30fps, 2 lanes, MCLK 19.2 MHz)
+		if (!i2c->writeGcTable(sensorAddr, mbeipu::kGc5035Global,
+		                       sizeof(mbeipu::kGc5035Global) / sizeof(mbeipu::kGc5035Global[0]), &failIdx)) {
+			log->appendf("  [SENSOR GC5035] global table failed at idx=%u (abrt=0x%x)\n",
+			             failIdx, i2c->lastTxAbrt);
+			return false;
+		}
+		if (!i2c->writeGcTable(sensorAddr, mbeipu::kGc5035Mode2592x1944,
+		                       sizeof(mbeipu::kGc5035Mode2592x1944) / sizeof(mbeipu::kGc5035Mode2592x1944[0]), &failIdx)) {
+			log->appendf("  [SENSOR GC5035] mode table failed at idx=%u (abrt=0x%x)\n",
+			             failIdx, i2c->lastTxAbrt);
+			return false;
+		}
+		uint32_t expVal = exposure ? exposure : 0x258u;
+		if (expVal < 4u) expVal = 4u;
+		if (expVal > 2008u - 16u) expVal = 2008u - 16u;
+		uint32_t aGain = gain ? gain : 0x100u;
+		if (aGain < 0x100u) aGain = 0x100u;
+		if (aGain > 16u * 0x100u) aGain = 16u * 0x100u;
+		int idx = 16;
+		for (; idx >= 0; --idx) if (aGain >= mbeipu::kGc5035AgcParam[idx][0]) break;
+		const uint32_t dgi = (aGain * 256u / mbeipu::kGc5035AgcParam[idx][0]) & 0xFFFFu;
+		const bool ok = i2c->writeReg8(sensorAddr, 0xFE, 0x00, 1) &&
+		                i2c->writeReg8(sensorAddr, 0x41, static_cast<uint16_t>((2008u >> 8) & 0x3Fu), 1) &&
+		                i2c->writeReg8(sensorAddr, 0x42, static_cast<uint16_t>(2008u & 0xFFu), 1) &&
+		                i2c->writeReg8(sensorAddr, 0x03, static_cast<uint16_t>((expVal >> 8) & 0x3Fu), 1) &&
+		                i2c->writeReg8(sensorAddr, 0x04, static_cast<uint16_t>(expVal & 0xFFu), 1) &&
+		                i2c->writeReg8(sensorAddr, 0xB6, static_cast<uint16_t>(mbeipu::kGc5035AgcParam[idx][1]), 1) &&
+		                i2c->writeReg8(sensorAddr, 0xB1, static_cast<uint16_t>((dgi >> 8) & 0x0Fu), 1) &&
+		                i2c->writeReg8(sensorAddr, 0xB2, static_cast<uint16_t>(dgi & 0xFCu), 1);
+		log->appendf("  [SENSOR GC5035] init+2592x1944 OK=%d (exp=%u vts=2008 aGain=%u agcIdx=%d dgi=0x%x abrt=0x%x)\n",
+		             ok ? 1 : 0, expVal, aGain, idx, dgi, i2c->lastTxAbrt);
+		return ok;
+	}
 	if (camId == mbeipu::kMbeIpuCamFront) {
 		// Front: SK Hynix HI846 (3280x2464 SGBRG10, 4 lanes, 19.2 MHz)
 		if (!i2c->writeRegTable(sensorAddr, mbeipu::kHi846Init,
@@ -2127,6 +2333,22 @@ bool MbeIpu6Cam::initSensorForCaptureLocked(DwI2cSession *i2c, uint32_t camId, u
 bool MbeIpu6Cam::setSensorStreamingLocked(DwI2cSession *i2c, uint32_t camId, uint8_t sensorAddr,
                                           uint8_t vcmAddr, bool enable) {
 	mbeipu::FwLogBuf *log = fFw.logBuf();
+	if (strEq(fLnk[camId].hid, "GCTI8034")) {
+		const bool ok = i2c->writeReg8(sensorAddr, 0xFE, 0x00, 1) &&
+		                i2c->writeReg8(sensorAddr, 0x3F, enable ? 0xD0u : 0x00u, 1);
+		if (!enable) IOSleep(20);
+		log->appendf("  [SENSOR GC8034] STREAM_%s -> %s (abrt=0x%x)\n",
+		             enable ? "ON" : "OFF", ok ? "OK" : "FAIL", i2c->lastTxAbrt);
+		return ok;
+	}
+	if (strEq(fLnk[camId].hid, "GCTI5035")) {
+		const bool ok = i2c->writeReg8(sensorAddr, 0xFE, 0x00, 1) &&
+		                i2c->writeReg8(sensorAddr, 0x3E, enable ? 0x91u : 0x01u, 1);
+		if (!enable) IOSleep(20);
+		log->appendf("  [SENSOR GC5035] STREAM_%s -> %s (abrt=0x%x)\n",
+		             enable ? "ON" : "OFF", ok ? "OK" : "FAIL", i2c->lastTxAbrt);
+		return ok;
+	}
 	if (camId == mbeipu::kMbeIpuCamFront) {
 		const bool ok = i2c->writeReg16(sensorAddr, 0x0A00u, enable ? 0x01u : 0x00u, 1u);
 		if (!enable) IOSleep(20);
@@ -2219,9 +2441,16 @@ IOReturn MbeIpu6Cam::ucCaptureFrame(uint32_t camId, uint32_t numFrames, uint32_t
 	const uint32_t nlanes     = lnk.ssdb.lanes ? lnk.ssdb.lanes : 4u;
 	ParsedDsc     *dsc        = &fDsc[lnk.ssdb.controllogicid];
 
-	uint32_t width  = 0;
-	uint32_t height = 0;
-	if (camId == mbeipu::kMbeIpuCamFront) {
+	uint32_t width = 0, height = 0;
+	if (strEq(lnk.hid, "GCTI8034")) {
+		width           = 3264u;
+		height          = 2448u;
+		out->bayerOrder = mbeipu::kBayerRGGB;
+	} else if (strEq(lnk.hid, "GCTI5035")) {
+		width           = 2592u;
+		height          = 1944u;
+		out->bayerOrder = mbeipu::kBayerGRBG;
+	} else if (camId == mbeipu::kMbeIpuCamFront) {
 		width           = 3280u;
 		height          = 2464u;
 		out->bayerOrder = mbeipu::kBayerGBRG;
@@ -2375,7 +2604,15 @@ IOReturn MbeIpu6Cam::ucStreamStart(MbeIpu6UserClient *client, uint32_t camId, ui
 	const uint8_t  dscId      = lnk.ssdb.controllogicid;
 
 	uint32_t width = 0, height = 0;
-	if (camId == mbeipu::kMbeIpuCamFront) {
+	if (strEq(lnk.hid, "GCTI8034")) {
+		width           = 3264u;
+		height          = 2448u;
+		out->bayerOrder = mbeipu::kBayerRGGB;
+	} else if (strEq(lnk.hid, "GCTI5035")) {
+		width           = 2592u;
+		height          = 1944u;
+		out->bayerOrder = mbeipu::kBayerGRBG;
+	} else if (camId == mbeipu::kMbeIpuCamFront) {
 		width           = 3280u;
 		height          = 2464u;
 		out->bayerOrder = mbeipu::kBayerGBRG;
@@ -2462,6 +2699,51 @@ IOReturn MbeIpu6Cam::ucStreamSetControls(uint32_t exposure, uint32_t gain, uint3
 		return kIOReturnNotReady;
 	}
 	bool ok = true;
+	if (strEq(fLnk[fLiveCamId].hid, "GCTI5035") || strEq(fLnk[fLiveCamId].hid, "GCTI8034")) {
+		const bool gc5035 = strEq(fLnk[fLiveCamId].hid, "GCTI5035");
+		ok = ok && fLiveI2c.writeReg8(fLiveSensorAddr, 0xFE, 0x00, 1);
+		if (exposure != mbeipu::kMbeIpuCtrlNoChange) {
+			uint32_t e = exposure;
+			if (gc5035) {
+				if (e < 4u) e = 4u;
+				if (e > 1992u) e = 1992u;
+				ok = ok && fLiveI2c.writeReg8(fLiveSensorAddr, 0x03, static_cast<uint16_t>((e >> 8) & 0x3Fu), 1) &&
+				            fLiveI2c.writeReg8(fLiveSensorAddr, 0x04, static_cast<uint16_t>(e & 0xFFu), 1);
+			} else {
+				e &= ~1u;
+				if (e < 4u) e = 4u;
+				if (e > 2492u) e = 2492u;
+				ok = ok && fLiveI2c.writeReg8(fLiveSensorAddr, 0x03, static_cast<uint16_t>(e), 2);
+			}
+		}
+		if (gain != mbeipu::kMbeIpuCtrlNoChange) {
+			if (gc5035) {
+				uint32_t a = gain;
+				if (a < 0x100u) a = 0x100u;
+				if (a > 16u * 0x100u) a = 16u * 0x100u;
+				int idx = 16;
+				for (; idx >= 0; --idx) if (a >= mbeipu::kGc5035AgcParam[idx][0]) break;
+				const uint32_t dgi = (a * 256u / mbeipu::kGc5035AgcParam[idx][0]) & 0xFFFFu;
+				ok = ok && fLiveI2c.writeReg8(fLiveSensorAddr, 0xB6, static_cast<uint16_t>(mbeipu::kGc5035AgcParam[idx][1]), 1) &&
+				            fLiveI2c.writeReg8(fLiveSensorAddr, 0xB1, static_cast<uint16_t>((dgi >> 8) & 0x0Fu), 1) &&
+				            fLiveI2c.writeReg8(fLiveSensorAddr, 0xB2, static_cast<uint16_t>(dgi & 0xFCu), 1);
+			} else {
+				const uint32_t gi = (gain > 6u) ? 6u : gain;
+				ok = ok && fLiveI2c.writeReg8(fLiveSensorAddr, 0xB6, static_cast<uint16_t>(gi), 1);
+				for (size_t k = 0; k < sizeof(mbeipu::kGc8034AgcBiasRegs); ++k)
+					ok = ok && fLiveI2c.writeReg8(fLiveSensorAddr, mbeipu::kGc8034AgcBiasRegs[k],
+					                              mbeipu::kGc8034AgcBias[gi][k], 1);
+			}
+		}
+		if (vcmPos != mbeipu::kMbeIpuCtrlNoChange && fLiveVcmAddr != 0) {
+			uint32_t p = (vcmPos > 1023u) ? 1023u : vcmPos;
+			const uint16_t w = static_cast<uint16_t>(p << 4);
+			const uint8_t b[2] = { static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w & 0xFFu) };
+			ok = ok && fLiveI2c.writeBytes(fLiveVcmAddr, b, 2u);
+		}
+		IOLockUnlock(fLock);
+		return ok ? kIOReturnSuccess : kIOReturnIOError;
+	}
 	if (fLiveCamId == mbeipu::kMbeIpuCamFront) {
 		if (exposure != mbeipu::kMbeIpuCtrlNoChange) {
 			uint32_t e = exposure;

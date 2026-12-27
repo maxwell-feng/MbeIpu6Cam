@@ -566,4 +566,10 @@ constexpr uint16_t kS5k3l6RegChipId        = 0x0000u;
 constexpr uint16_t kS5k3l6RegRevision      = 0x0002u;
 constexpr uint16_t kS5k3l6ExpectedChipId   = 0x30C6u;
 
+// ---- GalaxyCore GC5035 (front) / GC8034 (rear): 8-bit register address, 0xF0 chip ID ----
+constexpr uint8_t  kGcRegChipIdH           = 0xF0u;
+constexpr uint8_t  kGcRegChipIdL           = 0xF1u;
+constexpr uint16_t kGc5035ExpectedChipId   = 0x5035u;
+constexpr uint16_t kGc8034ExpectedChipId   = 0x8044u;
+
 } // namespace mbeipu

@@ -3,6 +3,7 @@
 
 #include "MbeIpu6Fw.h"
 #include "MbeIpu6SensorTables.h"
+#include "MbeIpu6GcTables.h"
 
 #include <IOKit/IOLib.h>
 #include <stdarg.h>
@@ -1540,15 +1541,16 @@ bool MbeIpu6Fw::mcdPhySetPower(uint32_t phyId, bool on) {
 	ctl = rd32(fBar0, phyCtlReg) & ~kCsiHubPhyCtlReset;
 	wr32(fBar0, phyCtlReg, ctl);
 
-	// 3. Write common_init_regs + both 4-lane port configs (Port 1->PHY0, Port 2->PHY2)
+	// 3. Write common_init_regs + port configs for Hi10 Max:
+	//    Port 1 (GC8034, 4 lanes) -> PHY0 x4_port0; Port 2 (GC5035, 2 lanes) -> PHY2 x2_port2
 	for (size_t i = 0; i < sizeof(kMcdPhyCommonInit) / sizeof(kMcdPhyCommonInit[0]); ++i) {
 		wr32(fBar0, phyBase + kMcdPhyCommonInit[i].reg, kMcdPhyCommonInit[i].val);
 	}
 	for (size_t i = 0; i < sizeof(kMcdPhyX4Port0) / sizeof(kMcdPhyX4Port0[0]); ++i) {
 		wr32(fBar0, phyBase + kMcdPhyX4Port0[i].reg, kMcdPhyX4Port0[i].val);
 	}
-	for (size_t i = 0; i < sizeof(kMcdPhyX4Port2) / sizeof(kMcdPhyX4Port2[0]); ++i) {
-		wr32(fBar0, phyBase + kMcdPhyX4Port2[i].reg, kMcdPhyX4Port2[i].val);
+	for (size_t i = 0; i < sizeof(kMcdPhyX2Port2) / sizeof(kMcdPhyX2Port2[0]); ++i) {
+		wr32(fBar0, phyBase + kMcdPhyX2Port2[i].reg, kMcdPhyX2Port2[i].val);
 	}
 
 	// 4. Set PHY reset bit (1) and wait for PHY_READY
@@ -1567,7 +1569,7 @@ bool MbeIpu6Fw::mcdPhySetPower(uint32_t phyId, bool on) {
 		return false;
 	}
 	fMcdPhyPowered = true;
-	fLog.appendf("  [PHY0] MCD D-PHY powerup + x4(port0+port2) config READY! (sts=0x%08x, %d polls)\n", st, polls);
+	fLog.appendf("  [PHY0] MCD D-PHY powerup + x4_port0 + x2_port2 config READY! (sts=0x%08x, %d polls)\n", st, polls);
 	return true;
 }
 
