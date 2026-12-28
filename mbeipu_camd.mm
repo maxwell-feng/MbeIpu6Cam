@@ -118,30 +118,47 @@ kernel void softisp_stats(
     uint sy = gid.y * 8u;
     if (sx >= p.srcWidth || sy >= p.srcHeight) return;
 
-    uint rawVal = uint(raw[sy * p.srcStrideU16 + sx]);
-    uint lin    = (rawVal > uint(p.blackLevel)) ? (rawVal - uint(p.blackLevel)) : 0u;
-    uint c      = bayerColor(p.bayerOrder, sx, sy);
+    uint sumLumaLocal = 0u;
+    uint cntLumaLocal = 0u;
+    uint clipLocal    = 0u;
 
-    if (c == 0u) {
-        atomic_fetch_add_explicit(&stats->sumR, lin, memory_order_relaxed);
-        atomic_fetch_add_explicit(&stats->cntR, 1u, memory_order_relaxed);
-    } else if (c == 1u) {
-        atomic_fetch_add_explicit(&stats->sumG, lin, memory_order_relaxed);
-        atomic_fetch_add_explicit(&stats->cntG, 1u, memory_order_relaxed);
-    } else {
-        atomic_fetch_add_explicit(&stats->sumB, lin, memory_order_relaxed);
-        atomic_fetch_add_explicit(&stats->cntB, 1u, memory_order_relaxed);
-    }
+    // Sample a 2x2 Bayer quad at each 8x8 grid point so R, G and B are all
+    // represented in the stats. Sampling only (sx, sy) would always hit the
+    // same Bayer phase (8 is even) and leave AWB without channel data.
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            uint x = sx + dx;
+            uint y = sy + dy;
+            if (x >= p.srcWidth || y >= p.srcHeight) continue;
+            uint rawVal = uint(raw[y * p.srcStrideU16 + x]);
+            uint lin    = (rawVal > uint(p.blackLevel)) ? (rawVal - uint(p.blackLevel)) : 0u;
+            uint c      = bayerColor(p.bayerOrder, x, y);
 
-    // Center-weighted metering (middle 60% weighted 2x for natural face/subject exposure)
-    bool inCenter = (sx > p.srcWidth / 5u && sx < (p.srcWidth * 4u) / 5u &&
-                     sy > p.srcHeight / 5u && sy < (p.srcHeight * 4u) / 5u);
-    uint w = inCenter ? 2u : 1u;
-    atomic_fetch_add_explicit(&stats->sumLuma, lin * w, memory_order_relaxed);
-    atomic_fetch_add_explicit(&stats->cntLuma, w, memory_order_relaxed);
-    if (rawVal >= 950u) {
-        atomic_fetch_add_explicit(&stats->clipCnt, 1u, memory_order_relaxed);
+            if (c == 0u) {
+                atomic_fetch_add_explicit(&stats->sumR, lin, memory_order_relaxed);
+                atomic_fetch_add_explicit(&stats->cntR, 1u, memory_order_relaxed);
+            } else if (c == 1u) {
+                atomic_fetch_add_explicit(&stats->sumG, lin, memory_order_relaxed);
+                atomic_fetch_add_explicit(&stats->cntG, 1u, memory_order_relaxed);
+            } else {
+                atomic_fetch_add_explicit(&stats->sumB, lin, memory_order_relaxed);
+                atomic_fetch_add_explicit(&stats->cntB, 1u, memory_order_relaxed);
+            }
+
+            // Center-weighted metering (middle 60% weighted 2x for natural face/subject exposure)
+            bool inCenter = (x > p.srcWidth / 5u && x < (p.srcWidth * 4u) / 5u &&
+                             y > p.srcHeight / 5u && y < (p.srcHeight * 4u) / 5u);
+            uint w = inCenter ? 2u : 1u;
+            sumLumaLocal += lin * w;
+            cntLumaLocal += w;
+            if (rawVal >= 950u) {
+                clipLocal += 1u;
+            }
+        }
     }
+    atomic_fetch_add_explicit(&stats->sumLuma, sumLumaLocal, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats->cntLuma, cntLumaLocal, memory_order_relaxed);
+    atomic_fetch_add_explicit(&stats->clipCnt, clipLocal, memory_order_relaxed);
 }
 
 // Malvar-He-Cutler 5x5 gradient-corrected linear Debayer at integer sensor coordinates (x, y)
@@ -913,6 +930,9 @@ private:
 				fGainR = 0.88f * fGainR + 0.12f * tR;
 				fGainB = 0.88f * fGainB + 0.12f * tB;
 			}
+		}
+		if ((fAeCounter % 120u) == 0u) {
+			fprintf(stderr, "[AWB] cam=%u gainR=%.3f gainB=%.3f\n", camId, fGainR, fGainB);
 		}
 
 		// 2. Smooth AE/AGC closed loop (update sensor every 2 frames to match 2-frame pipeline latency)
