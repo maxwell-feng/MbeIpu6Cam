@@ -440,6 +440,8 @@ void MbeIpu6Fw::initZero() {
 	fIsysMmu.initZero();
 	fCseIpcReady       = false;
 	fCseAuthed         = false;
+	fSecureMode        = false;
+	fFwMappedOnIsys    = false;
 	fPsysPowered       = false;
 	fIsysPowered       = false;
 	fIsysSyscomReady   = false;
@@ -462,7 +464,7 @@ void MbeIpu6Fw::destroyResources() {
 		(void)stopIsys();
 	}
 	freeCaptureBuffers();
-	freePsysFwMaps();
+	freeFwMaps();
 	fIsysMmu.teardown();
 	fPsysMmu.teardown();
 	fFwBuf.freeBuf();
@@ -477,7 +479,13 @@ void MbeIpu6Fw::destroyResources() {
 void MbeIpu6Fw::attachBar0(volatile uint8_t *bar0) {
 	fBar0 = bar0;
 	if (fBar0) {
-		fCseAuthed = buttressAuthDone();
+		const uint32_t sec = rd32(fBar0, kIpu6BtrsSecurityCtl);
+		fSecureMode = (sec & kIpu6SecFwSecureMode) != 0;
+		if (fSecureMode) {
+			fCseAuthed = buttressAuthDone();
+		} else if (!fFwComplete) {
+			fCseAuthed = false;
+		}
 	}
 }
 
@@ -495,12 +503,13 @@ bool MbeIpu6Fw::uploadFwChunk(uint32_t offset, uint32_t totalSize,
 	}
 	if (offset == 0) {
 		// Starting a fresh firmware upload: release any previous PSYS maps first
-		freePsysFwMaps();
+		freeFwMaps();
 		fFwBuf.freeBuf();
 		fFwTotalSize = 0;
 		fFwReceived  = 0;
 		fFwPkgDate   = 0;
 		fFwComplete  = false;
+		fCseAuthed   = false;
 		if (!fFwBuf.allocPages(totalSize, false)) {
 			fLastStepError = 3;
 			fLastStepCode  = 103;
@@ -595,9 +604,10 @@ bool MbeIpu6Fw::validateCpd(const uint8_t *data, size_t len) {
 	return true;
 }
 
-bool MbeIpu6Fw::createPkgDirOnPsys() {
+bool MbeIpu6Fw::createPkgDirOn(Ipu6Mmu &mmu, bool onIsys) {
 	if (!fFwBuf.virt || !fFwComplete) return false;
-	if (!fPsysMmu.mapDmaBuf(&fFwBuf, &fLog)) return false;
+	if (!mmu.mapDmaBuf(&fFwBuf, &fLog)) return false;
+	fFwMappedOnIsys = onIsys;
 
 	const uint8_t *src = static_cast<const uint8_t *>(fFwBuf.virt);
 	const auto *hdr    = reinterpret_cast<const Ipu6CpdHdr *>(src);
@@ -609,6 +619,7 @@ bool MbeIpu6Fw::createPkgDirOnPsys() {
 	const size_t pkgDirSize = kPkgDirHeaderBytes + manEnt.len + metEnt.len;
 	if (!fPkgDirBuf.allocPages(pkgDirSize, false)) {
 		fLog.appendf("[CPD] failed to alloc pkg_dir (%zu B)\n", pkgDirSize);
+		freeFwMaps();
 		return false;
 	}
 
@@ -644,25 +655,28 @@ bool MbeIpu6Fw::createPkgDirOnPsys() {
 	memcpy(pos, src + metEnt.offset, metEnt.len);
 	fPkgDirBuf.flushCache();
 
-	if (!fPsysMmu.mapDmaBuf(&fPkgDirBuf, &fLog)) {
+	if (!mmu.mapDmaBuf(&fPkgDirBuf, &fLog)) {
 		fPkgDirBuf.freeBuf();
+		freeFwMaps();
 		return false;
 	}
-	fLog.appendf("[CPD] pkg_dir built (%zu B, %u entries) at PSYS IOVA 0x%08x\n",
-	             pkgDirSize, dirHdr->ent_cnt, fPkgDirBuf.iova);
+	fLog.appendf("[CPD] pkg_dir built (%zu B, %u entries) at %s IOVA 0x%08x\n",
+	             pkgDirSize, dirHdr->ent_cnt, onIsys ? "ISYS" : "PSYS", fPkgDirBuf.iova);
 	return true;
 }
 
-void MbeIpu6Fw::freePsysFwMaps() {
+void MbeIpu6Fw::freeFwMaps() {
+	Ipu6Mmu &mmu = fFwMappedOnIsys ? fIsysMmu : fPsysMmu;
 	if (fPkgDirBuf.iova) {
-		fPsysMmu.unmapRange(fPkgDirBuf.iova, fPkgDirBuf.size);
+		mmu.unmapRange(fPkgDirBuf.iova, fPkgDirBuf.size);
 		fPkgDirBuf.iova = 0;
 	}
 	fPkgDirBuf.freeBuf();
 	if (fFwBuf.iova) {
-		fPsysMmu.unmapRange(fFwBuf.iova, fFwBuf.size);
+		mmu.unmapRange(fFwBuf.iova, fFwBuf.size);
 		fFwBuf.iova = 0;
 	}
+	fFwMappedOnIsys = false;
 }
 
 bool MbeIpu6Fw::buttressPower(bool isPsys, bool on) {
@@ -895,6 +909,13 @@ bool MbeIpu6Fw::authenticateFirmware() {
 		return false;
 	}
 
+	if (!fSecureMode) {
+		fCseAuthed = true;
+		fLastStepError = 0; fLastStepCode = 298;
+		fLog.appendf("[AUTH] non-secure mode: CPD validated; host firmware will be mapped into ISYS MMU in startIsys()\n");
+		return true;
+	}
+
 	if (buttressAuthDone()) {
 		fCseAuthed = true;
 		configureVcMechanism();
@@ -939,7 +960,7 @@ bool MbeIpu6Fw::authenticateFirmware() {
 	}
 
 	// Step 3: Map firmware + build/map pkg_dir in PSYS MMU
-	if (!createPkgDirOnPsys()) {
+	if (!createPkgDirOn(fPsysMmu, false)) {
 		fPsysMmu.hwCleanup();
 		(void)buttressPower(true, false);
 		(void)buttressPower(false, false);
@@ -1107,13 +1128,63 @@ void MbeIpu6Fw::isysSetupHw() {
 	fLog.appendf("  [ISYS] isysSetupHw OK (csiIrqs=0x%x, cdc={6,8,2})\n", csiIrqs);
 }
 
-void MbeIpu6Fw::isysConfigureSpc() {
+bool MbeIpu6Fw::isysConfigureSpc() {
 	uint32_t val = rd32(fBar0, kIpu6IsysSpcOff);
 	val |= kIpu6SpcIcacheInv;
 	wr32(fBar0, kIpu6IsysSpcOff, val);
-	// In secure mode, CSE placed pkg_dir at IMR offset 0x40
-	wr32(fBar0, kIpu6IsysDmemOff + kRegmemPkgDirAddr * 4u, kIpu6PkgDirImrOffset);
-	fLog.appendf("  [ISYS] configureSpc OK (spcCtrl=0x%x, pkgDirImr=0x%x)\n", val, kIpu6PkgDirImrOffset);
+
+	if (fSecureMode) {
+		// In secure mode, CSE placed pkg_dir at IMR offset 0x40
+		wr32(fBar0, kIpu6IsysDmemOff + kRegmemPkgDirAddr * 4u, kIpu6PkgDirImrOffset);
+		fLog.appendf("  [ISYS] configureSpc OK (spcCtrl=0x%x, mode=secure, pkgDirImr=0x%x)\n",
+		             val, kIpu6PkgDirImrOffset);
+		return true;
+	}
+
+	if (!fFwComplete || !fFwBuf.virt || !fFwBuf.iova || !fPkgDirBuf.iova) {
+		fLog.appendf("  [ISYS] non-secure SPC config failed: firmware/pkg_dir not mapped (fw=0x%x pkg=0x%x)\n",
+		             fFwBuf.iova, fPkgDirBuf.iova);
+		return false;
+	}
+
+	// Linux ipu6_configure_spc() non-secure path:
+	// program SPC icache/start PC from the ISYS cell program and pass the
+	// real pkg_dir IOVA through DMEM[0].
+	const uint8_t *src = static_cast<const uint8_t *>(fFwBuf.virt);
+	const auto *hdr = reinterpret_cast<const Ipu6CpdHdr *>(src);
+	const auto *ents = reinterpret_cast<const Ipu6CpdEnt *>(src + hdr->hdr_len);
+	const auto &modEnt = ents[2];
+	const uint8_t *modData = src + modEnt.offset;
+	const auto *modHdr = reinterpret_cast<const Ipu6CpdModuleDataHdr *>(modData);
+	const auto *dirHdr = reinterpret_cast<const Ipu6CpdHdr *>(modData + modHdr->hdr_len);
+	const auto *dirEnts = reinterpret_cast<const Ipu6CpdEnt *>(
+	    reinterpret_cast<const uint8_t *>(dirHdr) + dirHdr->hdr_len);
+
+	if (dirHdr->ent_cnt <= kCpdPkgDirIsysServerIdx) {
+		fLog.appendf("  [ISYS] non-secure SPC config failed: inner component count %u too small\n",
+		             dirHdr->ent_cnt);
+		return false;
+	}
+	const uint64_t serverOff = static_cast<uint64_t>(modEnt.offset) +
+	                           dirEnts[kCpdPkgDirIsysServerIdx].offset;
+	if (serverOff + sizeof(Ipu6CpdCellProgram) > fFwTotalSize) {
+		fLog.appendf("  [ISYS] non-secure SPC config failed: cell program out of bounds\n");
+		return false;
+	}
+	const auto *prog = reinterpret_cast<const Ipu6CpdCellProgram *>(src + serverOff);
+	if (prog->regs_addr != kIpu6IsysSpcOff) {
+		fLog.appendf("  [ISYS] WARN: CPD ISYS cell regs_addr=0x%x (expected 0x%x)\n",
+		             prog->regs_addr, kIpu6IsysSpcOff);
+	}
+	const uint32_t serverFwAddr = fFwBuf.iova + static_cast<uint32_t>(serverOff);
+	const uint32_t icacheBase = serverFwAddr + prog->blob_offset + prog->icache_source;
+	wr32(fBar0, kIpu6IsysSpcOff + kIpu6SpcRegStartPc, prog->start[1]);
+	wr32(fBar0, kIpu6IsysSpcOff + kIpu6SpcRegIcacheBase, icacheBase);
+	wr32(fBar0, kIpu6IsysSpcOff + kIpu6SpcRegIcacheMaster, kIpu6InfoReqDestIosf);
+	wr32(fBar0, kIpu6IsysDmemOff + kRegmemPkgDirAddr * 4u, fPkgDirBuf.iova);
+	fLog.appendf("  [ISYS] configureSpc OK (spcCtrl=0x%x, mode=non-secure, fwIova=0x%x, pkgDirIova=0x%x, startPc=0x%x, icacheBase=0x%x, regs=0x%x)\n",
+	             val, fFwBuf.iova, fPkgDirBuf.iova, prog->start[1], icacheBase, prog->regs_addr);
+	return true;
 }
 
 bool MbeIpu6Fw::isysQuerySp() const {
@@ -1321,7 +1392,26 @@ bool MbeIpu6Fw::startIsys() {
 		return false;
 	}
 	isysSetupHw();
-	isysConfigureSpc();
+	if (!fSecureMode && !(fFwMappedOnIsys && fPkgDirBuf.iova)) {
+		if (fFwMappedOnIsys) {
+			freeFwMaps();
+		}
+		if (!createPkgDirOn(fIsysMmu, true)) {
+			freeFwMaps();
+			fIsysMmu.hwCleanup();
+			buttressPower(false, false);
+			fLastStepError = 8; fLastStepCode = 308;
+			return false;
+		}
+	}
+	if (!isysConfigureSpc()) {
+		freeFwMaps();
+		fwComCloseAndRelease(true);
+		fIsysMmu.hwCleanup();
+		buttressPower(false, false);
+		fLastStepError = 9; fLastStepCode = 309;
+		return false;
+	}
 	if (!fwComPrepareAndOpen()) {
 		fwComCloseAndRelease(true);
 		fIsysMmu.hwCleanup();

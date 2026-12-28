@@ -109,7 +109,8 @@ public:
 	// Upload firmware bytes in chunks from userspace
 	bool uploadFwChunk(uint32_t offset, uint32_t totalSize, const uint8_t *bytes, uint32_t chunkLen);
 
-	// Stage 2A-1: Validate CPD + ISYS/PSYS power + PSYS MMU + CSE BOOT_LOAD + AUTH_RUN -> AUTH_DONE
+	// Stage 2A-1: Validate CPD. Secure mode: PSYS MMU + CSE BOOT_LOAD + AUTH_RUN.
+	// Non-secure mode: stage the host firmware for ISYS MMU programming in startIsys().
 	bool authenticateFirmware();
 
 	// Stage 2A-2: ISYS power + ISYS MMU + TSC sync + isys_setup_hw + SPC + SYSCOM READY
@@ -150,8 +151,8 @@ public:
 
 private:
 	bool validateCpd(const uint8_t *data, size_t len);
-	bool createPkgDirOnPsys();
-	void freePsysFwMaps();
+	bool createPkgDirOn(Ipu6Mmu &mmu, bool onIsys);
+	void freeFwMaps();
 
 	bool buttressPower(bool isPsys, bool on);
 	bool cseIpcReset();
@@ -162,7 +163,7 @@ private:
 	bool startTscSync();
 	void configureVcMechanism();
 	void isysSetupHw();
-	void isysConfigureSpc();
+	bool isysConfigureSpc();
 	bool isysQuerySp() const;
 	void isysStartSp();
 	bool fwComPrepareAndOpen();
@@ -205,7 +206,7 @@ private:
 	uint32_t          fFwPkgDate;
 	bool              fFwComplete;
 
-	// PSYS pkg_dir buffer (for CSE BOOT_LOAD)
+	// pkg_dir buffer (PSYS for CSE BOOT_LOAD, ISYS for non-secure SPC startup)
 	DmaBuf            fPkgDirBuf;
 
 	// ISYS SYSCOM shared DMA buffer
@@ -240,6 +241,8 @@ private:
 
 	bool              fCseIpcReady;
 	bool              fCseAuthed;
+	bool              fSecureMode;
+	bool              fFwMappedOnIsys;
 	bool              fPsysPowered;
 	bool              fIsysPowered;
 	bool              fIsysSyscomReady;

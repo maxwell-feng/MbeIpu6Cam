@@ -119,6 +119,10 @@ constexpr uint32_t kIpu6MmuInfoDestIosf    = (1u << 9);
 constexpr uint32_t kIpu6IsysDmemOff        = 0x200000u;
 constexpr uint32_t kIpu6IsysSpcOff         = 0x210000u;
 constexpr uint32_t kIpu6PkgDirImrOffset    = 0x40u;
+constexpr uint32_t kIpu6SpcRegStartPc      = 0x04u;
+constexpr uint32_t kIpu6SpcRegIcacheBase   = 0x10u;
+constexpr uint32_t kIpu6SpcRegIcacheMaster = 0x14u;
+constexpr uint32_t kIpu6InfoReqDestIosf    = (1u << 9);
 
 constexpr uint32_t kIpu6SpcStatusStart     = (1u << 1);
 constexpr uint32_t kIpu6SpcStatusRun       = (1u << 3);
@@ -405,6 +409,7 @@ constexpr uint32_t kCpdHdrMark             = 0x44504324u; // '$CPD'
 constexpr uint64_t kPkgDirHdrMark          = 0x5F4955504B44525FULL; // '_IUPKDR_'
 constexpr uint32_t kCpdMetaExtnTypeIunit   = 0x10u;
 constexpr uint32_t kCpdMetaImgMainFw       = 2u;
+constexpr uint32_t kCpdPkgDirIsysServerIdx = 1u;
 
 struct __attribute__((packed)) Ipu6CpdHdr {
 	uint32_t hdr_mark;
@@ -453,6 +458,35 @@ struct __attribute__((packed)) Ipu6CpdMetaCmpnt {
 	uint8_t  attrs[16];
 };
 static_assert(sizeof(Ipu6CpdMetaCmpnt) == 84, "Ipu6CpdMetaCmpnt must be 84 bytes");
+
+// Linux struct ipu6_cell_program: per-component program descriptor in the CPD.
+// For the ISYS server component (pkg_dir index 1), regs_addr is the SPC window.
+struct __attribute__((packed)) Ipu6CpdCellProgram {
+	uint32_t magic_number;
+	uint32_t blob_offset;
+	uint32_t blob_size;
+	uint32_t start[3];
+	uint32_t icache_source;
+	uint32_t icache_target;
+	uint32_t icache_size;
+	uint32_t pmem_source;
+	uint32_t pmem_target;
+	uint32_t pmem_size;
+	uint32_t data_source;
+	uint32_t data_target;
+	uint32_t data_size;
+	uint32_t bss_target;
+	uint32_t bss_size;
+	uint32_t cell_id;
+	uint32_t regs_addr;
+	uint32_t cell_pmem_data_bus_address;
+	uint32_t cell_dmem_data_bus_address;
+	uint32_t cell_pmem_control_bus_address;
+	uint32_t cell_dmem_control_bus_address;
+	uint32_t next;
+	uint32_t dummy[2];
+};
+static_assert(sizeof(Ipu6CpdCellProgram) == 104, "Ipu6CpdCellProgram must be 104 bytes");
 
 // ---- Intel Alder Lake-P LPSS DesignWare I2C Registers (BAR0 + off) ----
 constexpr uint32_t kDwCompTypeMagic        = 0x44570140u; // 'DW\x01@'
