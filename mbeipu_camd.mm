@@ -327,6 +327,8 @@ public:
 		return true;
 	}
 
+	bool isMetal() const { return fUseMetal; }
+
 	bool processFrame(const uint8_t *rawSlot, uint32_t slotBytes,
 	                  const IspParamsCpu &params,
 	                  uint8_t *outNv12, IspStatsCpu *outStats) {
@@ -722,7 +724,8 @@ class CamDaemon {
 public:
 	int run(const char *fwPath) {
 		fFwPath = fwPath;
-		fIsp.init();
+		// Metal is initialized lazily when the first stream starts: the daemon
+		// launches at boot before WindowServer/GPU is ready for a root process.
 
 		// Pre-authenticate IPU6EP firmware once if driver is already loaded
 		(void)fDrv.openAndAuth(fFwPath.c_str());
@@ -1045,6 +1048,9 @@ private:
 				                      wantVcm, &sinfo)) {
 					usleep(250000);
 					continue;
+				}
+				if (!fIsp.isMetal()) {
+					fIsp.init();
 				}
 				activeCam   = wantCam;
 				activeW     = wantW;
