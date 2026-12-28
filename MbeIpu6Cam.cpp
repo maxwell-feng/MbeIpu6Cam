@@ -2455,7 +2455,7 @@ IOReturn MbeIpu6Cam::ucCaptureFrame(uint32_t camId, uint32_t numFrames, uint32_t
 	if (strEq(lnk.hid, "GCTI8034")) {
 		width           = 3264u;
 		height          = 2448u;
-		out->bayerOrder = mbeipu::kBayerGRBG; // Windows graph_settings bayer_order=GRBG
+		out->bayerOrder = mbeipu::kBayerRGGB; // GC8034 RGGB (Linux gc8034 / tested on Hi10 Max)
 	} else if (strEq(lnk.hid, "GCTI5035")) {
 		width           = 2592u;
 		height          = 1944u;
@@ -2620,7 +2620,7 @@ IOReturn MbeIpu6Cam::ucStreamStart(MbeIpu6UserClient *client, uint32_t camId, ui
 	if (strEq(lnk.hid, "GCTI8034")) {
 		width           = 3264u;
 		height          = 2448u;
-		out->bayerOrder = mbeipu::kBayerGRBG; // Windows graph_settings bayer_order=GRBG
+		out->bayerOrder = mbeipu::kBayerRGGB; // GC8034 RGGB (Linux gc8034 / tested on Hi10 Max)
 	} else if (strEq(lnk.hid, "GCTI5035")) {
 		width           = 2592u;
 		height          = 1944u;

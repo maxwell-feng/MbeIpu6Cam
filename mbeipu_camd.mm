@@ -442,14 +442,21 @@ private:
 		IspStatsCpu st {};
 		for (uint32_t y = 0; y < p.srcHeight; y += 8u) {
 			for (uint32_t x = 0; x < p.srcWidth; x += 8u) {
-				uint32_t rv  = raw[y * p.srcStrideU16 + x];
-				uint32_t lin = (rv > static_cast<uint32_t>(p.blackLevel)) ? (rv - static_cast<uint32_t>(p.blackLevel)) : 0u;
-				int c = bayerCol(p.bayerOrder, x, y);
-				if (c == 0)      { st.sumR += lin; st.cntR++; }
-				else if (c == 1) { st.sumG += lin; st.cntG++; }
-				else             { st.sumB += lin; st.cntB++; }
-				st.sumLuma += lin; st.cntLuma++;
-				if (rv >= 950u) st.clipCnt++;
+				for (uint32_t dy = 0u; dy < 2u; ++dy) {
+					for (uint32_t dx = 0u; dx < 2u; ++dx) {
+						uint32_t sx = x + dx;
+						uint32_t sy = y + dy;
+						if (sx >= p.srcWidth || sy >= p.srcHeight) continue;
+						uint32_t rv  = raw[sy * p.srcStrideU16 + sx];
+						uint32_t lin = (rv > static_cast<uint32_t>(p.blackLevel)) ? (rv - static_cast<uint32_t>(p.blackLevel)) : 0u;
+						int c = bayerCol(p.bayerOrder, sx, sy);
+						if (c == 0)      { st.sumR += lin; st.cntR++; }
+						else if (c == 1) { st.sumG += lin; st.cntG++; }
+						else             { st.sumB += lin; st.cntB++; }
+						st.sumLuma += lin; st.cntLuma++;
+						if (rv >= 950u) st.clipCnt++;
+					}
+				}
 			}
 		}
 		if (outStats) *outStats = st;
@@ -913,7 +920,7 @@ private:
 			fMinGain  = 0.0f;
 			fMaxGain  = 6.0f;
 			fGainR    = 1.85f;
-			fGainB    = 1.38f;
+			fGainB    = 1.75f;
 		}
 		fAeCounter = 0;
 	}
