@@ -2209,12 +2209,8 @@ bool MbeIpu6Cam::initSensorForCaptureLocked(DwI2cSession *i2c, uint32_t camId, u
 	}
 	if (strEq(fLnk[camId].hid, "GCTI5035")) {
 		// Front: GalaxyCore GC5035 (2592x1944 @30fps, 2 lanes, MCLK 19.2 MHz)
-		if (!i2c->writeGcTable(sensorAddr, mbeipu::kGc5035Global,
-		                       sizeof(mbeipu::kGc5035Global) / sizeof(mbeipu::kGc5035Global[0]), &failIdx)) {
-			log->appendf("  [SENSOR GC5035] global table failed at idx=%u (abrt=0x%x)\n",
-			             failIdx, i2c->lastTxAbrt);
-			return false;
-		}
+		// Use only the 19.2 MHz table: it is the complete power-on/PLL/analog/
+		// MIPI sequence for this module (SSDB reports mclk=19200000).
 		if (!i2c->writeGcTable(sensorAddr, mbeipu::kGc5035Mode2592x1944,
 		                       sizeof(mbeipu::kGc5035Mode2592x1944) / sizeof(mbeipu::kGc5035Mode2592x1944[0]), &failIdx)) {
 			log->appendf("  [SENSOR GC5035] mode table failed at idx=%u (abrt=0x%x)\n",

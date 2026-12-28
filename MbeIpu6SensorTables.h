@@ -21,7 +21,7 @@ struct SensorReg {
 struct GcReg {
 	uint8_t  addr;
 	uint16_t val;
-	uint8_t  size;    // 1 or 2 bytes (big-endian)
+	uint8_t  size = 1; // 1 or 2 bytes (big-endian)
 };
 
 struct PhyReg {
