@@ -3,8 +3,9 @@
 //  - Connects to MbeIpu6Cam.kext (v0.4.0) via IOUserClient & zero-copy IOConnectMapMemory
 //  - Authenticates ipu6epadln_fw.bin once on startup
 //  - Runs real-time Metal 2 Compute Shader SoftISP (Malvar-He-Cutler 5x5 Debayer + BLC +
-//    smooth Gray-World AWB + 3x3 CCM + sRGB + BT.709 NV12 720p/1080p) with CPU fallback
-//  - Runs closed-loop AE/AGC updating sensor exposure & gain live over I2C
+//    neutral-weighted AWB + per-sensor 3x3 CCM + sRGB + BT.709 NV12 720p/1080p) with CPU fallback
+//  - Runs closed-loop AE/AGC with provisional per-sensor profiles, updating sensor exposure & gain live over I2C
+//  - Runs rear GC8034 contrast AF (DW9714) one-shot sweep, with manual VCM override
 //  - Serves NV12 frames over /var/run/mbeipu_camd.sock to CMIOExtension & MbeIpu6Camera.app
 //  - Automatically powers down sensor, privacy LED & ISYS when no clients are streaming!
 
@@ -55,6 +56,329 @@ static inline float clampf(float v, float lo, float hi) {
 	return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
+// ---- 每传感器 ISP profile（P1-A：AWB / CCM / AE）----
+// 注意：下表所有数值都是 PROVISIONAL（临时基线），直搬自旧单传感器硬编码路径
+// （mbeipu_camd.mm b756cb3），不是实测标定结果。两颗传感器必须各自独立调参。
+// 调参入口就是这张表：改完重新编译 daemon 即可，不需要改算法代码。
+struct SensorProfile {
+    const char *name;
+    uint32_t    camId;
+    // AE 初值与边界（单位与 resetAeAwb / ISP 控制一致）
+    float    initExp;
+    float    initGain;
+    float    minExp;
+    float    maxExp;
+    float    minGain;
+    float    maxGain;
+    // AE 闭环策略
+    float    aeTargetLuma;      // 线性（post-BLC）平均亮度目标，0..959 标度
+    float    aeDeadband;        // 目标附近死区半宽（小数，0.12 = ±12%）
+    float    aeClipFrac;        // 高光裁剪样本比例阈值
+    float    aeDamp;            // 对 rawRatio 的比例阻尼
+    float    aeMinRatio;        // 单次 AE 步进比例下限
+    float    aeMaxRatio;        // 单次 AE 步进比例上限
+    // GC8034 离散增益迟滞（GC5035 连续增益不使用）
+    bool     aeGainHysteresis;  // false = 回退旧逻辑（立即换档、只升不降）
+    uint32_t aeGainHoldUpdates; // 连续多少次 AE 决策（每 2 帧一次）才允许换档
+    float    aeGainDownMargin;  // 降档所需曝光余量（0.90 = 需有 10% 余量）
+    // AWB 初值与策略
+    float    initGainR;
+    float    initGainB;
+    uint32_t awbMinNeutralSamples; // 中性样本加权计数低于此值则回退灰世界
+    float    awbSlowAlpha;         // 稳态慢平滑系数（旧值 0.12）
+    float    awbFastAlpha;         // 大色偏/场景切换快平滑系数
+    float    awbFastThreshold;     // 目标相对当前增益偏差超过此值启用快平滑
+    // CCM：行主序 3x3。当前两颗传感器都先复用旧通用矩阵，仅结构上 per-sensor。
+    // 以后用色卡替换的方法：固定曝光/增益与 AWB，在 2-3 种已知光源下拍 24 色卡 RAW，
+    // 按传感器拟合 WB-gained 线性 RGB -> 参考线性 sRGB 的 3x3 最小二乘矩阵；
+    // 每行归一化使行和≈1 以保持 R=G=B 中性轴，再只替换对应传感器的这 9 个数。
+    float    ccm[9];
+};
+
+static const SensorProfile kSensorProfiles[] = {
+    {
+        // Front: GC5035（模拟增益码 0x100..0x1000 = 1.0x..16x，曝光 4..1992）
+        "Front GC5035", mbeipu::kMbeIpuCamFront,
+        600.0f, 256.0f, 16.0f, 1992.0f, 256.0f, 4096.0f,
+        175.0f, 0.12f, 0.04f, 0.35f, 0.75f, 1.35f,
+        false, 0u, 1.0f,
+        1.65f, 1.35f, 64u, 0.12f, 0.35f, 0.25f,
+        {
+            // 旧通用 CCM（provisional；非 GC5035 实测标定）
+            1.32f, -0.22f, -0.10f,
+           -0.14f,  1.26f, -0.12f,
+           -0.04f, -0.30f,  1.34f
+        }
+    },
+    {
+        // Rear: GC8034（模拟增益档位 0..6 = 1.0x..7.66x，曝光 4..2492 步长 2）
+        "Rear GC8034", mbeipu::kMbeIpuCamRear,
+        1400.0f, 0.0f, 16.0f, 2492.0f, 0.0f, 6.0f,
+        175.0f, 0.12f, 0.04f, 0.35f, 0.75f, 1.35f,
+        true, 3u, 0.90f,
+        1.85f, 1.75f, 64u, 0.12f, 0.35f, 0.25f,
+        {
+            // 旧通用 CCM（provisional；非 GC8034 实测标定）
+            1.32f, -0.22f, -0.10f,
+           -0.14f,  1.26f, -0.12f,
+           -0.04f, -0.30f,  1.34f
+        }
+    }
+};
+
+static const SensorProfile &sensorProfileFor(uint32_t camId) {
+    for (const SensorProfile &p : kSensorProfiles) {
+        if (p.camId == camId) return p;
+    }
+    return kSensorProfiles[1]; // 旧逻辑：非 Front 一律按 Rear 处理
+}
+
+// ---- P1-B: rear GC8034 contrast AF (DW9714) ----
+// One-shot contrast AF, enabled for the rear camera only.  The focus score is a
+// brightness-normalised Tenengrad energy over the central 56% of the NV12 Y plane.
+// State machine: Idle -> Coarse sweep (0..1023, step 96) -> Fine search (peak +/-64,
+// step 16) -> Locked.  A new stream starts a fresh one-shot search; a persistent
+// scene-signature change or an explicit flags bit2 request restarts.  A manual
+// SET_CONTROLS VCM always wins: it stops AF and takes the manual value.
+// Initial hint from the vcm_y sweep: peak ~VCM 200 (default 350 is soft); never
+// hard-coded — the full 0..1023 coarse sweep decides the peak for each scene.
+
+enum AfState : uint32_t {
+	kAfIdle = 0,
+	kAfCoarse,
+	kAfFine,
+	kAfLocked,
+	kAfManual,
+};
+
+static constexpr uint32_t kAfVcmMin = 0u;
+static constexpr uint32_t kAfVcmMax = 1023u;
+static constexpr uint32_t kAfCoarseStep = 96u;
+static constexpr uint32_t kAfFineStep = 16u;
+static constexpr uint32_t kAfFineHalfSpan = 64u;
+static constexpr uint32_t kAfSettleFrames = 2u;
+static constexpr uint32_t kAfMaxMovesPerRun = 48u;
+static constexpr uint32_t kAfSceneCheckEvery = 10u;
+static constexpr uint32_t kAfSceneHitsNeeded = 2u;
+static constexpr uint64_t kAfCooldownNs = 3000000000ULL;
+static constexpr float kAfScoreDeadband = 0.03f;
+static constexpr float kAfSceneSigThreshold = 16.0f;
+
+struct AfFrameEval {
+	float score = 0.0f;
+	float meanLuma = 0.0f;
+	float sceneSig[64] = {};
+	bool valid = false;
+};
+
+static AfFrameEval computeFocusScore(const uint8_t *yPlane, uint32_t width, uint32_t height,
+                                     uint32_t strideY) {
+	AfFrameEval ev;
+	if (!yPlane || width < 32u || height < 32u || strideY < width) return ev;
+
+	// Centre 56% ROI (within the requested 50-60% central region).
+	const uint32_t roiW = width * 56u / 100u;
+	const uint32_t roiH = height * 56u / 100u;
+	const uint32_t roiX = (width - roiW) / 2u;
+	const uint32_t roiY = (height - roiH) / 2u;
+	const uint32_t roiX1 = roiX + roiW;
+	const uint32_t roiY1 = roiY + roiH;
+
+	uint64_t sumG2 = 0; // sum of squared central-difference gradients
+	uint64_t sumI = 0;
+	uint32_t count = 0;
+	uint32_t cellSum[64] = {};
+	uint32_t cellCnt[64] = {};
+
+	for (uint32_t y = roiY + 1u; y + 1u < roiY1; y += 2u) {
+		const uint8_t *rowC = yPlane + static_cast<size_t>(y) * strideY;
+		const uint8_t *rowU = rowC - strideY;
+		const uint8_t *rowD = rowC + strideY;
+		const uint32_t cy = ((y - roiY) * 8u) / roiH;
+		for (uint32_t x = roiX + 1u; x + 1u < roiX1; x += 2u) {
+			const int gx = static_cast<int>(rowC[x + 1u]) - static_cast<int>(rowC[x - 1u]);
+			const int gy = static_cast<int>(rowD[x]) - static_cast<int>(rowU[x]);
+			sumG2 += static_cast<uint64_t>(gx * gx + gy * gy);
+			const uint32_t luma = rowC[x];
+			sumI += luma;
+			++count;
+			const uint32_t cx = ((x - roiX) * 8u) / roiW;
+			const uint32_t ci = ((cy < 8u ? cy : 7u) * 8u + (cx < 8u ? cx : 7u)) & 63u;
+			cellSum[ci] += luma;
+			cellCnt[ci] += 1u;
+		}
+	}
+	if (count < 64u) return ev;
+
+	const float mean = static_cast<float>(sumI) / static_cast<float>(count);
+	const float normMean = (mean > 16.0f) ? mean : 16.0f;
+	ev.score = 1000.0f * (static_cast<float>(sumG2) / static_cast<float>(count)) /
+	           (normMean * normMean);
+	ev.meanLuma = mean;
+	for (uint32_t i = 0; i < 64u; ++i) {
+		const float m = cellCnt[i] ? (static_cast<float>(cellSum[i]) / static_cast<float>(cellCnt[i])) : mean;
+		ev.sceneSig[i] = m - mean; // global-brightness-invariant structure signature
+	}
+	ev.valid = true;
+	return ev;
+}
+
+static float afSceneDistance(const float *a, const float *b) {
+	float d = 0.0f;
+	for (uint32_t i = 0; i < 64u; ++i) d += fabsf(a[i] - b[i]);
+	return d / 64.0f;
+}
+
+class ContrastAf {
+public:
+	AfState state() const { return fState; }
+
+	// Start a fresh one-shot search; returns the first VCM target (kAfVcmMin).
+	uint32_t start(uint32_t startVcm, uint64_t nowNs, const char *reason) {
+		(void)nowNs;
+		fState = kAfCoarse;
+		fMoves = 1u; // the initial move to kAfVcmMin below
+		fHaveBest = false;
+		fBestScore = 0.0f;
+		fBestPos = startVcm;
+		fProbePos = kAfVcmMin;
+		fFinePos = kAfVcmMin;
+		fFineHi = kAfVcmMax;
+		fSettle = kAfSettleFrames;
+		fSceneHits = 0u;
+		fFrameCounter = 0u;
+		fLockedValid = false;
+		fprintf(stderr, "[AF] start reason=%s startVcm=%u range=%u..%u coarseStep=%u fineStep=%u settle=%u\n",
+		        reason, startVcm, kAfVcmMin, kAfVcmMax, kAfCoarseStep, kAfFineStep, kAfSettleFrames);
+		return fProbePos;
+	}
+
+	bool manualOverride() {
+		const bool changed = (fState != kAfManual);
+		fState = kAfManual;
+		fSettle = 0u;
+		fSceneHits = 0u;
+		return changed;
+	}
+
+	void reset() { fState = kAfIdle; fSettle = 0u; }
+
+	// Feed one rear-camera NV12 frame (after fIsp.processFrame). Returns true when
+	// a new VCM target should be sent through the existing fDesiredVcm path.
+	bool onFrame(const uint8_t *yPlane, uint32_t width, uint32_t height, uint32_t strideY,
+	             uint64_t nowNs, uint32_t *outVcm) {
+		if (fState == kAfIdle || fState == kAfManual) return false;
+		if (fState == kAfLocked) return onLockedFrame(yPlane, width, height, strideY, nowNs, outVcm);
+
+		if (fSettle > 0u) { --fSettle; return false; }
+		const AfFrameEval ev = computeFocusScore(yPlane, width, height, strideY);
+		if (!ev.valid) return false;
+
+		fprintf(stderr, "[AF] %s vcm=%u score=%.3f luma=%.1f\n",
+		        fState == kAfCoarse ? "coarse" : "fine", fProbePos, ev.score, ev.meanLuma);
+
+		if (!fHaveBest || ev.score > fBestScore * (1.0f + kAfScoreDeadband)) {
+			fBestScore = ev.score;
+			fBestPos = fProbePos;
+			fHaveBest = true;
+		}
+
+		if (fState == kAfCoarse) {
+			const uint32_t next = fProbePos + kAfCoarseStep;
+			if (next <= kAfVcmMax) return requestMove(next, outVcm);
+			uint32_t hi = fBestPos + kAfFineHalfSpan;
+			if (hi > kAfVcmMax) hi = kAfVcmMax;
+			const uint32_t lo = (fBestPos > kAfFineHalfSpan) ? (fBestPos - kAfFineHalfSpan) : kAfVcmMin;
+			fFineHi = hi;
+			fFinePos = lo;
+			fState = kAfFine;
+			fprintf(stderr, "[AF] coarse done bestVcm=%u bestScore=%.3f -> fine %u..%u step=%u\n",
+			        fBestPos, fBestScore, lo, hi, kAfFineStep);
+			return requestMove(fFinePos, outVcm);
+		}
+
+		// kAfFine
+		const uint32_t next = fFinePos + kAfFineStep;
+		if (next <= fFineHi) { fFinePos = next; return requestMove(fFinePos, outVcm); }
+		if (fFinePos != fFineHi) { fFinePos = fFineHi; return requestMove(fFinePos, outVcm); }
+
+		fprintf(stderr, "[AF] fine done bestVcm=%u bestScore=%.3f\n", fBestPos, fBestScore);
+		fState = kAfLocked;
+		fSettle = kAfSettleFrames;
+		fSceneHits = 0u;
+		fFrameCounter = 0u;
+		fLockedValid = false;
+		if (fBestPos != fProbePos) return requestMove(fBestPos, outVcm);
+		fSettle = 0u;
+		return false;
+	}
+
+private:
+	bool requestMove(uint32_t pos, uint32_t *outVcm) {
+		if (fMoves >= kAfMaxMovesPerRun) {
+			fprintf(stderr, "[AF] abort maxMoves=%u at vcm=%u (locking best=%u)\n",
+			        kAfMaxMovesPerRun, fProbePos, fBestPos);
+			fState = kAfLocked;
+			fSettle = 0u;
+			fLockedValid = false;
+			fFrameCounter = 0u;
+			return false;
+		}
+		++fMoves;
+		fProbePos = pos;
+		fSettle = kAfSettleFrames;
+		*outVcm = pos;
+		return true;
+	}
+
+	bool onLockedFrame(const uint8_t *yPlane, uint32_t width, uint32_t height, uint32_t strideY,
+	                   uint64_t nowNs, uint32_t *outVcm) {
+		if (fSettle > 0u) { --fSettle; return false; }
+		const AfFrameEval ev = computeFocusScore(yPlane, width, height, strideY);
+		if (!ev.valid) return false;
+
+		if (!fLockedValid) {
+			memcpy(fLockedSig, ev.sceneSig, sizeof(fLockedSig));
+			fLockedValid = true;
+			fFrameCounter = 0u;
+			fSceneHits = 0u;
+			fLastSearchEndNs = nowNs;
+			fprintf(stderr, "[AF] lock vcm=%u score=%.3f luma=%.1f moves=%u\n",
+			        fProbePos, ev.score, ev.meanLuma, fMoves);
+			return false;
+		}
+
+		if ((++fFrameCounter % kAfSceneCheckEvery) != 0u) return false;
+		const float dist = afSceneDistance(fLockedSig, ev.sceneSig);
+		if (dist > kAfSceneSigThreshold) {
+			if (fSceneHits < 255u) ++fSceneHits;
+			if (fSceneHits >= kAfSceneHitsNeeded && (nowNs - fLastSearchEndNs) >= kAfCooldownNs) {
+				fprintf(stderr, "[AF] scene change dist=%.1f hits=%u -> restart\n", dist, fSceneHits);
+				*outVcm = start(fProbePos, nowNs, "scene-change");
+				return true;
+			}
+		} else {
+			fSceneHits = 0u;
+		}
+		return false;
+	}
+
+	AfState fState = kAfIdle;
+	uint32_t fMoves = 0u;
+	bool fHaveBest = false;
+	float fBestScore = 0.0f;
+	uint32_t fBestPos = 0u;
+	uint32_t fProbePos = 0u;
+	uint32_t fFinePos = 0u;
+	uint32_t fFineHi = 0u;
+	uint32_t fSettle = 0u;
+	uint32_t fSceneHits = 0u;
+	uint32_t fFrameCounter = 0u;
+	bool fLockedValid = false;
+	float fLockedSig[64] = {};
+	uint64_t fLastSearchEndNs = 0u;
+};
+
 // ---- Embedded Metal 2 Compute Shader Source (compiled at runtime via MTLDevice) ----
 static const char *kMetalSoftIspSource = R"MSL(
 #include <metal_stdlib>
@@ -77,6 +401,7 @@ struct IspParams {
     float gainB;
     float digitalGain;  // subtle fine exposure trim
     uint  mirrorX;
+    float ccm[9];       // per-sensor 3x3 CCM, row-major, populated from SensorProfile
 };
 
 struct IspStats {
@@ -89,6 +414,13 @@ struct IspStats {
     atomic_uint sumLuma;
     atomic_uint cntLuma;
     atomic_uint clipCnt;
+    // Low-saturation / neutral pixel statistics (weighted 2 for strongly neutral, 1 for weakly neutral)
+    atomic_uint sumNeutralR;
+    atomic_uint sumNeutralG;
+    atomic_uint sumNeutralB;
+    atomic_uint cntNeutralR;
+    atomic_uint cntNeutralG;
+    atomic_uint cntNeutralB;
 };
 
 inline uint bayerColor(uint order, uint x, uint y) {
@@ -215,11 +547,11 @@ inline float3 applyColorPipeline(float3 rgb, constant IspParams &p) {
     rgb.g *= p.gainG * p.digitalGain;
     rgb.b *= p.gainB * p.digitalGain;
 
-    // 2. 3x3 Color Correction Matrix (calibrated for natural skin tones & clean whites)
+    // 2. 3x3 Color Correction Matrix injected per sensor via IspParams.ccm (row-major)
     float3 ccm;
-    ccm.r =  1.32f * rgb.r - 0.22f * rgb.g - 0.10f * rgb.b;
-    ccm.g = -0.14f * rgb.r + 1.26f * rgb.g - 0.12f * rgb.b;
-    ccm.b = -0.04f * rgb.r - 0.30f * rgb.g + 1.34f * rgb.b;
+    ccm.r = p.ccm[0] * rgb.r + p.ccm[1] * rgb.g + p.ccm[2] * rgb.b;
+    ccm.g = p.ccm[3] * rgb.r + p.ccm[4] * rgb.g + p.ccm[5] * rgb.b;
+    ccm.b = p.ccm[6] * rgb.r + p.ccm[7] * rgb.g + p.ccm[8] * rgb.b;
     ccm = clamp(ccm, 0.0f, 1.0f);
 
     // 3. sRGB electro-optical transfer function
@@ -296,13 +628,20 @@ struct IspParamsCpu {
 	float    gainB;
 	float    digitalGain;
 	uint32_t mirrorX;
+	float    ccm[9]; // must stay layout-identical to MSL IspParams
 };
 
 struct IspStatsCpu {
 	uint32_t sumR, sumG, sumB;
 	uint32_t cntR, cntG, cntB;
 	uint32_t sumLuma, cntLuma, clipCnt;
+	uint32_t sumNeutralR, sumNeutralG, sumNeutralB;
+	uint32_t cntNeutralR, cntNeutralG, cntNeutralB;
 };
+
+// These sizes mirror the MSL structs above (all fields are 4-byte scalars or float arrays).
+static_assert(sizeof(IspParamsCpu) == 100, "IspParamsCpu layout must match MSL IspParams");
+static_assert(sizeof(IspStatsCpu) == 60, "IspStatsCpu layout must match MSL IspStats");
 
 // ---- Metal 2 SoftISP Engine (with seamless CPU fallback) ----
 class SoftIspEngine {
@@ -442,6 +781,9 @@ private:
 		IspStatsCpu st {};
 		for (uint32_t y = 0; y < p.srcHeight; y += 8u) {
 			for (uint32_t x = 0; x < p.srcWidth; x += 8u) {
+				uint32_t qSumR = 0u, qSumG = 0u, qSumB = 0u;
+				uint32_t qCntR = 0u, qCntG = 0u, qCntB = 0u;
+				bool     qClip = false;
 				for (uint32_t dy = 0u; dy < 2u; ++dy) {
 					for (uint32_t dx = 0u; dx < 2u; ++dx) {
 						uint32_t sx = x + dx;
@@ -450,11 +792,40 @@ private:
 						uint32_t rv  = raw[sy * p.srcStrideU16 + sx];
 						uint32_t lin = (rv > static_cast<uint32_t>(p.blackLevel)) ? (rv - static_cast<uint32_t>(p.blackLevel)) : 0u;
 						int c = bayerCol(p.bayerOrder, sx, sy);
-						if (c == 0)      { st.sumR += lin; st.cntR++; }
-						else if (c == 1) { st.sumG += lin; st.cntG++; }
-						else             { st.sumB += lin; st.cntB++; }
+						if (c == 0)      { qSumR += lin; qCntR++; }
+						else if (c == 1) { qSumG += lin; qCntG++; }
+						else             { qSumB += lin; qCntB++; }
 						st.sumLuma += lin; st.cntLuma++;
-						if (rv >= 950u) st.clipCnt++;
+						if (rv >= 950u) { st.clipCnt++; qClip = true; }
+					}
+				}
+				st.sumR += qSumR; st.cntR += qCntR;
+				st.sumG += qSumG; st.cntG += qCntG;
+				st.sumB += qSumB; st.cntB += qCntB;
+				// Mirror softisp_stats neutral-pixel statistics (keep thresholds/weights in sync):
+				// judge neutrality in current WB-gained space and exclude clipped quads.
+				if (!qClip && qCntR == 1u && qCntG == 2u && qCntB == 1u) {
+					float rAvg = static_cast<float>(qSumR);
+					float gAvg = 0.5f * static_cast<float>(qSumG);
+					float bAvg = static_cast<float>(qSumB);
+					float wr = rAvg * p.gainR;
+					float wg = gAvg * p.gainG;
+					float wb = bAvg * p.gainB;
+					float mn = wr < wg ? wr : wg;
+					mn = mn < wb ? mn : wb;
+					float mx = wr > wg ? wr : wg;
+					mx = mx > wb ? mx : wb;
+					if (mn > 1.0f) {
+						float ratio = mx / mn;
+						uint32_t nw = (ratio <= 1.2f) ? 2u : ((ratio <= 1.5f) ? 1u : 0u);
+						if (nw > 0u) {
+							st.sumNeutralR += qSumR * nw;
+							st.sumNeutralG += qSumG * nw;
+							st.sumNeutralB += qSumB * nw;
+							st.cntNeutralR += qCntR * nw;
+							st.cntNeutralG += qCntG * nw;
+							st.cntNeutralB += qCntB * nw;
+						}
 					}
 				}
 			}
@@ -488,6 +859,9 @@ private:
 				float v = 0.5f * (sample(ix, iy - 1) + sample(ix, iy + 1));
 				if (bayerCol(p.bayerOrder, ix + 1, iy) == 0) { r = h; b = v; } else { b = h; r = v; }
 			}
+			// CPU fallback keeps the original CPU color path: WB gains + gamma 2.2, no CCM.
+			// p.ccm is populated for both paths but only the Metal shader applies it; if CPU
+			// output ever needs GPU parity, apply the 3x3 CCM here between gain and gamma.
 			r *= p.gainR * p.digitalGain;
 			g *= p.gainG * p.digitalGain;
 			b *= p.gainB * p.digitalGain;
@@ -873,6 +1247,9 @@ private:
 			c.flags       = cmd.flags;
 			c.manualExp   = cmd.manualExp;
 			c.activateSeq = ++fActivateSeq;
+			if (c.camId == mbeipu::kMbeIpuCamRear && (cmd.flags & mbeipu::kMbeCamFlagAutoFocus) != 0u) {
+				fAfTriggerSeq.fetch_add(1u);
+			}
 			fprintf(stderr, "[CAMD] Client fd=%d START cam=%u %ux%u vcm=%u\n",
 			        c.fd, c.camId, c.outWidth, c.outHeight, c.vcmPos);
 		} else if (cmd.cmd == mbeipu::kMbeCamCmdStopStream) {
@@ -881,8 +1258,13 @@ private:
 		} else if (cmd.cmd == mbeipu::kMbeCamCmdSetControls) {
 			if (cmd.vcmPos <= 1023u) {
 				c.vcmPos = cmd.vcmPos;
+				std::lock_guard<std::mutex> lk(fVcmMtx);
+				fManualVcm.store(cmd.vcmPos);
 				fDesiredVcm.store(cmd.vcmPos);
 				fVcmDirty.store(true);
+				fManualSeq.fetch_add(1u);
+			} else if ((cmd.flags & mbeipu::kMbeCamFlagAutoFocus) != 0u) {
+				fAfTriggerSeq.fetch_add(1u);
 			}
 		}
 	}
@@ -900,46 +1282,71 @@ private:
 		return nullptr;
 	}
 
+	void applyAfVcm(uint32_t pos) {
+		std::lock_guard<std::mutex> lk(fVcmMtx);
+		fDesiredVcm.store(pos);
+		fVcmDirty.store(true);
+	}
+
+	bool consumeVcmDirty(uint32_t *out) {
+		std::lock_guard<std::mutex> lk(fVcmMtx);
+		if (!fVcmDirty.exchange(false)) return false;
+		*out = fDesiredVcm.load();
+		return true;
+	}
+
 	void resetAeAwb(uint32_t camId) {
-		if (camId == mbeipu::kMbeIpuCamFront) {
-			// Front: GC5035 (analog gain 0x100..0x1000 = 1.0x..16x, exposure 4..1992)
-			fCurExp   = 600.0f;
-			fCurGain  = 256.0f;
-			fMaxExp   = 1992.0f;
-			fMinExp   = 16.0f;
-			fMinGain  = 256.0f;
-			fMaxGain  = 4096.0f;
-			fGainR    = 1.65f;
-			fGainB    = 1.35f;
-		} else {
-			// Rear: GC8034 (analog gain index 0..6 = 1.0x..7.66x, exposure 4..2492 step 2)
-			fCurExp   = 1400.0f;
-			fCurGain  = 0.0f;
-			fMaxExp   = 2492.0f;
-			fMinExp   = 16.0f;
-			fMinGain  = 0.0f;
-			fMaxGain  = 6.0f;
-			fGainR    = 1.85f;
-			fGainB    = 1.75f;
-		}
+		const SensorProfile &prof = sensorProfileFor(camId);
+		fCurExp   = prof.initExp;
+		fCurGain  = prof.initGain;
+		fMaxExp   = prof.maxExp;
+		fMinExp   = prof.minExp;
+		fMinGain  = prof.minGain;
+		fMaxGain  = prof.maxGain;
+		fGainR    = prof.initGainR;
+		fGainB    = prof.initGainB;
 		fAeCounter = 0;
+		// Reset AE gain-step hysteresis state
+		fAePendingGainIdx = -1;
+		fAeGainHold       = 0;
+		fprintf(stderr, "[CAMD] AE/AWB profile for cam=%u: %s (PROVISIONAL baseline) "
+		        "targetLuma=%.1f deadband=+-%.0f%% clipFrac=%.2f initR=%.2f initB=%.2f\n",
+		        camId, prof.name, prof.aeTargetLuma, prof.aeDeadband * 100.0f,
+		        prof.aeClipFrac, prof.initGainR, prof.initGainB);
 	}
 
 	void updateAeAwb(uint32_t camId, const IspStatsCpu &st) {
-		// 1. Smooth Gray-World AWB
-		if (st.cntR > 32 && st.cntG > 32 && st.cntB > 32) {
-			float mR = static_cast<float>(st.sumR) / st.cntR;
-			float mG = static_cast<float>(st.sumG) / st.cntG;
-			float mB = static_cast<float>(st.sumB) / st.cntB;
+		const SensorProfile &prof = sensorProfileFor(camId);
+
+		// 1. AWB: prefer neutral/low-saturation pixel means, fall back to gray-world when too few
+		fAwbUsingNeutral = (st.cntNeutralR >= prof.awbMinNeutralSamples &&
+		                    st.cntNeutralG >= prof.awbMinNeutralSamples &&
+		                    st.cntNeutralB >= prof.awbMinNeutralSamples);
+		uint32_t aSumR = fAwbUsingNeutral ? st.sumNeutralR : st.sumR;
+		uint32_t aSumG = fAwbUsingNeutral ? st.sumNeutralG : st.sumG;
+		uint32_t aSumB = fAwbUsingNeutral ? st.sumNeutralB : st.sumB;
+		uint32_t aCntR = fAwbUsingNeutral ? st.cntNeutralR : st.cntR;
+		uint32_t aCntG = fAwbUsingNeutral ? st.cntNeutralG : st.cntG;
+		uint32_t aCntB = fAwbUsingNeutral ? st.cntNeutralB : st.cntB;
+		if (aCntR > 32 && aCntG > 32 && aCntB > 32) {
+			float mR = static_cast<float>(aSumR) / aCntR;
+			float mG = static_cast<float>(aSumG) / aCntG;
+			float mB = static_cast<float>(aSumB) / aCntB;
 			if (mR > 4.0f && mG > 4.0f && mB > 4.0f) {
 				float tR = clampf(mG / mR, 0.75f, 2.75f);
 				float tB = clampf(mG / mB, 0.75f, 2.50f);
-				fGainR = 0.88f * fGainR + 0.12f * tR;
-				fGainB = 0.88f * fGainB + 0.12f * tB;
+				// Large target-vs-current deviation => fast update; steady scene => slow smoothing
+				float devR = fabsf(tR - fGainR) / (fGainR > 0.001f ? fGainR : 0.001f);
+				float devB = fabsf(tB - fGainB) / (fGainB > 0.001f ? fGainB : 0.001f);
+				float alpha = (devR > prof.awbFastThreshold || devB > prof.awbFastThreshold)
+				              ? prof.awbFastAlpha : prof.awbSlowAlpha;
+				fGainR = (1.0f - alpha) * fGainR + alpha * tR;
+				fGainB = (1.0f - alpha) * fGainB + alpha * tB;
 			}
 		}
 		if ((fAeCounter % 120u) == 0u) {
-			fprintf(stderr, "[AWB] cam=%u gainR=%.3f gainB=%.3f\n", camId, fGainR, fGainB);
+			fprintf(stderr, "[AWB] cam=%u gainR=%.3f gainB=%.3f src=%s\n",
+			        camId, fGainR, fGainB, fAwbUsingNeutral ? "neutral" : "gray");
 		}
 
 		// 2. Smooth AE/AGC closed loop (update sensor every 2 frames to match 2-frame pipeline latency)
@@ -948,16 +1355,20 @@ private:
 
 		float meanLuma = static_cast<float>(st.sumLuma) / st.cntLuma; // linear post-BLC (0..959)
 		float clipFrac = static_cast<float>(st.clipCnt) / static_cast<float>(st.cntR + st.cntG + st.cntB + 1u);
-		const float targetLuma = 175.0f;
+		const float targetLuma = prof.aeTargetLuma;
 
 		float ratio = 1.0f;
-		if (clipFrac > 0.04f) {
+		if (clipFrac > prof.aeClipFrac) {
 			ratio = 0.86f; // highlight protection
-		} else if (meanLuma < targetLuma * 0.88f || meanLuma > targetLuma * 1.12f) {
+		} else if (meanLuma < targetLuma * (1.0f - prof.aeDeadband) ||
+		           meanLuma > targetLuma * (1.0f + prof.aeDeadband)) {
 			float rawRatio = targetLuma / (meanLuma > 5.0f ? meanLuma : 5.0f);
 			// Damp step to prevent hunting
-			ratio = clampf(1.0f + (rawRatio - 1.0f) * 0.35f, 0.75f, 1.35f);
+			ratio = clampf(1.0f + (rawRatio - 1.0f) * prof.aeDamp, prof.aeMinRatio, prof.aeMaxRatio);
 		} else {
+			// Inside deadband: clear any pending gain-step candidate
+			fAePendingGainIdx = -1;
+			fAeGainHold       = 0;
 			return; // inside deadband
 		}
 
@@ -967,7 +1378,7 @@ private:
 			float total = fCurExp * gMult * ratio;
 			if (total <= fMaxExp) {
 				fCurExp  = clampf(total, fMinExp, fMaxExp);
-				fCurGain = 256.0f;
+				fCurGain = fMinGain;
 			} else {
 				fCurExp  = fMaxExp;
 				float ng = (total / fMaxExp) * 256.0f;
@@ -984,22 +1395,65 @@ private:
 			if (gi > 6) gi = 6;
 			float gMult = kGainTab[gi];
 			float total = fCurExp * gMult * ratio;
-			if (total <= fMaxExp) {
-				fCurExp  = clampf(total, fMinExp, fMaxExp);
-				fCurGain = static_cast<float>(gi);
-			} else {
-				fCurExp  = fMaxExp;
-				float need = total / fMaxExp;
-				int ng = 6;
-				for (int i = 0; i <= 6; ++i) {
-					if (kGainTab[i] >= need) { ng = i; break; }
+			if (!prof.aeGainHysteresis) {
+				// Original fallback logic: raise gain index immediately when exposure saturates;
+				// the original path never lowers the index.
+				if (total <= fMaxExp) {
+					fCurExp  = clampf(total, fMinExp, fMaxExp);
+					fCurGain = static_cast<float>(gi);
+				} else {
+					fCurExp  = fMaxExp;
+					float need = total / fMaxExp;
+					int ng = 6;
+					for (int i = 0; i <= 6; ++i) {
+						if (kGainTab[i] >= need) { ng = i; break; }
+					}
+					fCurGain = static_cast<float>(ng);
 				}
-				fCurGain = static_cast<float>(ng);
+			} else {
+				// Exposure-first desired gain index: smallest step whose exposure fits in fMaxExp.
+				int desired = 0;
+				if (total > fMaxExp) {
+					float need = total / fMaxExp;
+					desired = 6;
+					for (int i = 0; i <= 6; ++i) {
+						if (kGainTab[i] >= need) { desired = i; break; }
+					}
+				}
+				int target = gi;
+				if (desired > gi) {
+					target = desired;
+				} else if (desired < gi) {
+					// Only step down when the resulting exposure keeps headroom below maxExp
+					float expAfter = total / kGainTab[desired];
+					if (expAfter <= fMaxExp * prof.aeGainDownMargin) {
+						target = desired;
+					}
+				}
+				if (target != gi) {
+					// Require aeGainHoldUpdates consecutive AE decisions (one every 2 frames)
+					// to request the same step before actually changing the index.
+					if (fAePendingGainIdx == target) {
+						++fAeGainHold;
+					} else {
+						fAePendingGainIdx = target;
+						fAeGainHold       = 1;
+					}
+					if (fAeGainHold >= prof.aeGainHoldUpdates) {
+						gi = target;
+						fAePendingGainIdx = -1;
+						fAeGainHold       = 0;
+					}
+				} else {
+					fAePendingGainIdx = -1;
+					fAeGainHold       = 0;
+				}
+				fCurExp  = clampf(total / kGainTab[gi], fMinExp, fMaxExp);
+				fCurGain = static_cast<float>(gi);
 			}
 			uint32_t vcmArg = mbeipu::kMbeIpuCtrlNoChange;
-			if (fVcmDirty.exchange(false)) {
-				vcmArg = fDesiredVcm.load();
-			}
+			uint32_t vcmReq = 0u;
+			if (consumeVcmDirty(&vcmReq)) vcmArg = vcmReq;
 			fDrv.setControls(static_cast<uint32_t>(fCurExp + 0.5f),
 			                 static_cast<uint32_t>(fCurGain + 0.5f),
 			                 vcmArg);
@@ -1010,11 +1464,15 @@ private:
 		uint32_t activeCam   = 0xFFFFFFFFu;
 		uint32_t activeW     = 1280u;
 		uint32_t activeH     = 720u;
+		uint64_t activeSeq   = 0;
 		uint64_t idleSinceNs = 0;
 		uint32_t seq         = 0;
 		uint64_t fpsWinStart = hostTimeNs();
 		uint32_t fpsWinCnt   = 0;
 		uint32_t curFpsX10   = 300u;
+		uint32_t afSeenManualSeq  = fManualSeq.load();
+		uint32_t afSeenTriggerSeq = fAfTriggerSeq.load();
+		uint32_t afWarmupFrames = 0u;
 
 		std::vector<uint8_t> nv12Buf(1920u * 1080u * 3u / 2u);
 
@@ -1026,6 +1484,8 @@ private:
 			uint32_t wantVcm    = 350;
 			uint32_t wantFlags  = 0;
 			uint64_t bestSeq    = 0;
+			uint64_t wantSeq    = 0;
+			bool     afSkipThisFrame = false;
 
 			{
 				std::lock_guard<std::mutex> lk(fClientsMtx);
@@ -1038,6 +1498,7 @@ private:
 						wantH      = c.outHeight;
 						wantVcm    = c.vcmPos;
 						wantFlags  = c.flags;
+						wantSeq    = c.activateSeq;
 					}
 				}
 			}
@@ -1059,6 +1520,8 @@ private:
 
 			// Start or switch camera if needed
 			if (!fDrv.isStreaming() || activeCam != wantCam) {
+				const uint32_t afManualSeqAtStart = fManualSeq.load();
+				const uint32_t afTriggerSeqAtStart = fAfTriggerSeq.load();
 				if (fDrv.isStreaming()) {
 					fDrv.stopStream(false);
 				}
@@ -1067,7 +1530,11 @@ private:
 					continue;
 				}
 				resetAeAwb(wantCam);
-				fDesiredVcm.store(wantVcm);
+				{
+					std::lock_guard<std::mutex> lk(fVcmMtx);
+					fDesiredVcm.store(wantVcm);
+					fVcmDirty.store(false);
+				}
 				mbeipu::MbeIpuStreamInfoOut sinfo {};
 				if (!fDrv.startStream(wantCam,
 				                      static_cast<uint32_t>(fCurExp),
@@ -1082,15 +1549,40 @@ private:
 				activeCam   = wantCam;
 				activeW     = wantW;
 				activeH     = wantH;
+				activeSeq   = wantSeq;
 				fpsWinStart = hostTimeNs();
 				fpsWinCnt   = 0;
+
+				// P1-B: rear GC8034 one-shot contrast AF starts with each new stream.
+				afSeenManualSeq  = afManualSeqAtStart;
+				afSeenTriggerSeq = afTriggerSeqAtStart;
+				if (wantCam == mbeipu::kMbeIpuCamRear) {
+					fAf.reset();
+					afWarmupFrames = 30u;
+					afSkipThisFrame = true;
+				} else {
+					fAf.reset();
+				}
 			} else {
 				activeW = wantW;
 				activeH = wantH;
-				if (wantCam == mbeipu::kMbeIpuCamRear && fVcmDirty.exchange(false)) {
+				if (wantSeq != activeSeq) {
+					activeSeq = wantSeq;
+					afSeenManualSeq  = fManualSeq.load();
+					afSeenTriggerSeq = fAfTriggerSeq.load();
+					if (wantCam == mbeipu::kMbeIpuCamRear) {
+						fAf.reset();
+						afWarmupFrames = 30u;
+						afSkipThisFrame = true;
+					}
+				}
+			}
+			{
+				uint32_t vcmArg = 0u;
+				if (activeCam == mbeipu::kMbeIpuCamRear && consumeVcmDirty(&vcmArg)) {
 					fDrv.setControls(mbeipu::kMbeIpuCtrlNoChange,
 					                 mbeipu::kMbeIpuCtrlNoChange,
-					                 fDesiredVcm.load());
+					                 vcmArg);
 				}
 			}
 
@@ -1126,6 +1618,8 @@ private:
 			ip.gainB        = fGainB;
 			ip.digitalGain  = 1.05f;
 			ip.mirrorX      = (wantFlags & 1u) ? 1u : 0u;
+			// Per-sensor CCM from the profile (provisional generic matrix; replace after color-card fit)
+			memcpy(ip.ccm, sensorProfileFor(activeCam).ccm, sizeof(ip.ccm));
 
 			const uint32_t nv12Bytes = activeW * activeH * 3u / 2u;
 			if (nv12Buf.size() < nv12Bytes) nv12Buf.resize(nv12Bytes);
@@ -1133,6 +1627,41 @@ private:
 			IspStatsCpu stats {};
 			fIsp.processFrame(slot, sinfo.slotStride, ip, nv12Buf.data(), &stats);
 			updateAeAwb(activeCam, stats);
+
+			if (activeCam == mbeipu::kMbeIpuCamRear) {
+				const uint64_t afNowNs = hostTimeNs();
+				const uint32_t ms = fManualSeq.load();
+				if (ms != afSeenManualSeq) {
+					afSeenManualSeq = ms;
+					if (fAf.manualOverride()) {
+						fprintf(stderr, "[AF] manual override vcm=%u (auto AF stopped)\n",
+						        fDesiredVcm.load());
+					}
+					const uint32_t manualVcm = fManualVcm.load();
+					std::lock_guard<std::mutex> lk(fVcmMtx);
+					fDesiredVcm.store(manualVcm);
+					fVcmDirty.store(true);
+				}
+				bool afRestarted = false;
+				const uint32_t ts = fAfTriggerSeq.load();
+				if (ts != afSeenTriggerSeq) {
+					afSeenTriggerSeq = ts;
+					applyAfVcm(fAf.start(fDesiredVcm.load(), afNowNs, "user-trigger"));
+					afRestarted = true;
+				}
+				if (afWarmupFrames > 0u) {
+					if (--afWarmupFrames == 0u) {
+						applyAfVcm(fAf.start(fDesiredVcm.load(), afNowNs, "stream-delayed"));
+						afRestarted = true;
+					}
+				}
+				if (!afSkipThisFrame && !afRestarted) {
+					uint32_t afVcm = 0u;
+					if (fAf.onFrame(nv12Buf.data(), activeW, activeH, activeW, afNowNs, &afVcm)) {
+						applyAfVcm(afVcm);
+					}
+				}
+			}
 
 			++fpsWinCnt;
 			const uint64_t nowNs = hostTimeNs();
@@ -1195,8 +1724,17 @@ private:
 	float                   fGainR   = 1.65f;
 	float                   fGainB   = 1.35f;
 	uint32_t                fAeCounter = 0;
+	int                     fAePendingGainIdx = -1;
+	uint32_t                fAeGainHold = 0;
+	bool                    fAwbUsingNeutral = false;
 	std::atomic<uint32_t>   fDesiredVcm{350};
 	std::atomic<bool>       fVcmDirty{false};
+	std::atomic<uint32_t>   fManualVcm{350};
+	// P1-B: rear GC8034 contrast AF state (capture thread only) and its mailbox.
+	ContrastAf              fAf;
+	std::mutex              fVcmMtx;
+	std::atomic<uint32_t>   fManualSeq{0};
+	std::atomic<uint32_t>   fAfTriggerSeq{0};
 };
 
 } // namespace

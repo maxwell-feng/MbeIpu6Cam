@@ -17,6 +17,10 @@ static constexpr const char *kMbeCamFwPath     = "/Library/Application Support/M
 static constexpr uint32_t kMbeCamCmdMagic   = 0x4D42434Du; // 'MBCM'
 static constexpr uint32_t kMbeCamFrameMagic = 0x4D424652u; // 'MBFR'
 
+static constexpr uint32_t kMbeCamFlagMirrorX   = 1u << 0;
+static constexpr uint32_t kMbeCamFlagManualExp = 1u << 1;
+static constexpr uint32_t kMbeCamFlagAutoFocus = 1u << 2; // rear GC8034: SET_CONTROLS asks a one-shot AF re-trigger
+
 enum MbeCamCmdType : uint32_t {
 	kMbeCamCmdStartStream = 1,
 	kMbeCamCmdStopStream  = 2,
@@ -31,7 +35,7 @@ struct MbeCamClientCmd {
 	uint32_t outWidth;  // e.g. 1280 or 1920
 	uint32_t outHeight; // e.g. 720 or 1080
 	uint32_t vcmPos;    // 0..1023 or 0xFFFFFFFF (no change)
-	uint32_t flags;     // bit 0: mirrorX, bit 1: manualExp
+	uint32_t flags;     // bit 0: mirrorX, bit 1: manualExp, bit 2: autoFocus (rear AF; see kMbeCamFlagAutoFocus)
 	uint32_t manualExp; // optional manual exposure override
 };
 
