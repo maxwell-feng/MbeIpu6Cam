@@ -893,8 +893,8 @@ OSDefineMetaClassAndStructors(MbeIpu6UserClient, IOUserClient)
 static MbeIpu6Cam *gIpuInst = nullptr;
 // -1 = auto (per sensor); 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
 static int gMbeBayerOverride = -1;
-// Test switch for GC8034 only: 0=SSDB mclk (19.2MHz), 1=force 24MHz (30fps)
-static int gMbeGc8034Mclk24 = 0;
+// GC8034 only: 1=24MHz (30fps, default), 0=SSDB mclk (19.2MHz, 24fps fallback)
+static int gMbeGc8034Mclk24 = 1;
 
 // ---- sysctl handlers ----
 static int sysctlIpuInfo(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -982,7 +982,7 @@ SYSCTL_PROC(_debug_mbeipu, OID_AUTO, reprobe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 SYSCTL_PROC(_debug_mbeipu, OID_AUTO, bayer, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlIpuBayer, "I", "Override Bayer order (-1=auto, 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR)");
 SYSCTL_PROC(_debug_mbeipu, OID_AUTO, gc24, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-            nullptr, 0, sysctlIpuGc24, "I", "Set 1 to force GC8034 MCLK 24MHz for next stream (default 0=19.2MHz)");
+            nullptr, 0, sysctlIpuGc24, "I", "GC8034 MCLK for next stream: 1=24MHz/30fps (default), 0=19.2MHz/24fps fallback");
 
 // ---- Lifecycle ----
 bool MbeIpu6Cam::init(OSDictionary *dict) {
@@ -1804,8 +1804,8 @@ void MbeIpu6Cam::probeSingleCameraLocked(ParsedLink *lnk) {
 	}
 	const int busIdx = lnk->i2cs[sensorI2cIdx].busIdx;
 	const uint8_t sensorAddr = lnk->i2cs[sensorI2cIdx].addr7;
-	uint32_t mclkHz = lnk->ssdb.mclkspeed ? lnk->ssdb.mclkspeed : 19200000u;
-	if (gMbeGc8034Mclk24 && strEq(lnk->hid, "GCTI8034")) mclkHz = 24000000u;
+	// Keep the boot chip-ID probe at the SSDB clock (19.2MHz); capture/live opt into 24MHz.
+	const uint32_t mclkHz = lnk->ssdb.mclkspeed ? lnk->ssdb.mclkspeed : 19200000u;
 
 	DwI2cSession i2c;
 	if (!i2c.openBus(busIdx, &fProbeLog)) {
@@ -2172,7 +2172,7 @@ bool MbeIpu6Cam::initSensorForCaptureLocked(DwI2cSession *i2c, uint32_t camId, u
 	uint32_t failIdx = 0;
 
 	if (strEq(fLnk[camId].hid, "GCTI8034")) {
-		// Rear: GalaxyCore GC8034 (3264x2448 @24fps, 4 lanes, MCLK 19.2 MHz)
+		// Rear: GalaxyCore GC8034 (3264x2448, 4 lanes; 19.2MHz=24fps, 24MHz=30fps default)
 		if (!i2c->writeGcTable(sensorAddr, mbeipu::kGc8034Init,
 		                       sizeof(mbeipu::kGc8034Init) / sizeof(mbeipu::kGc8034Init[0]), &failIdx)) {
 			log->appendf("  [SENSOR GC8034] init table failed at idx=%u (abrt=0x%x)\n",
