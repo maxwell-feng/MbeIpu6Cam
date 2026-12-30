@@ -156,7 +156,7 @@ static constexpr uint32_t kAfVcmMax = 1023u;
 static constexpr uint32_t kAfCoarseStep = 96u;
 static constexpr uint32_t kAfFineStep = 16u;
 static constexpr uint32_t kAfFineHalfSpan = 64u;
-static constexpr uint32_t kAfSettleFrames = 2u;
+static constexpr uint32_t kAfSettleFrames = 6u;
 static constexpr uint32_t kAfMaxMovesPerRun = 48u;
 static constexpr uint32_t kAfSceneCheckEvery = 10u;
 static constexpr uint32_t kAfSceneHitsNeeded = 2u;
@@ -1558,7 +1558,7 @@ private:
 				afSeenTriggerSeq = afTriggerSeqAtStart;
 				if (wantCam == mbeipu::kMbeIpuCamRear) {
 					fAf.reset();
-					afWarmupFrames = 30u;
+					afWarmupFrames = 120u;
 					afSkipThisFrame = true;
 				} else {
 					fAf.reset();
@@ -1572,7 +1572,7 @@ private:
 					afSeenTriggerSeq = fAfTriggerSeq.load();
 					if (wantCam == mbeipu::kMbeIpuCamRear) {
 						fAf.reset();
-						afWarmupFrames = 30u;
+						afWarmupFrames = 120u;
 						afSkipThisFrame = true;
 					}
 				}
