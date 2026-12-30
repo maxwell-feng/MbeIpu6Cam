@@ -893,6 +893,8 @@ OSDefineMetaClassAndStructors(MbeIpu6UserClient, IOUserClient)
 static MbeIpu6Cam *gIpuInst = nullptr;
 // -1 = auto (per sensor); 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
 static int gMbeBayerOverride = -1;
+// Test switch for GC8034 only: 0=SSDB mclk (19.2MHz), 1=force 24MHz (30fps)
+static int gMbeGc8034Mclk24 = 0;
 
 // ---- sysctl handlers ----
 static int sysctlIpuInfo(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -957,6 +959,14 @@ static int sysctlIpuBayer(struct sysctl_oid *oidp, void *, int, struct sysctl_re
 	return 0;
 }
 
+static int sysctlIpuGc24(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int val = gMbeGc8034Mclk24;
+	const int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val == 0 || val == 1) gMbeGc8034Mclk24 = val;
+	return 0;
+}
+
 SYSCTL_NODE(_debug, OID_AUTO, mbeipu, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Huawei MateBook E 2023 Intel IPU6EP Camera Driver");
 SYSCTL_PROC(_debug_mbeipu, OID_AUTO, info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -971,6 +981,8 @@ SYSCTL_PROC(_debug_mbeipu, OID_AUTO, reprobe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
             nullptr, 0, sysctlIpuReprobe, "I", "Write 1 to re-run Phase 1 sensor probe");
 SYSCTL_PROC(_debug_mbeipu, OID_AUTO, bayer, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlIpuBayer, "I", "Override Bayer order (-1=auto, 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR)");
+SYSCTL_PROC(_debug_mbeipu, OID_AUTO, gc24, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlIpuGc24, "I", "Set 1 to force GC8034 MCLK 24MHz for next stream (default 0=19.2MHz)");
 
 // ---- Lifecycle ----
 bool MbeIpu6Cam::init(OSDictionary *dict) {
@@ -1051,6 +1063,7 @@ bool MbeIpu6Cam::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_mbeipu_fw);
 	sysctl_register_oid(&sysctl__debug_mbeipu_reprobe);
 	sysctl_register_oid(&sysctl__debug_mbeipu_bayer);
+	sysctl_register_oid(&sysctl__debug_mbeipu_gc24);
 
 	setProperty("MbeIpu6Phase", "Phase3-LiveStream+ZeroCopyRing");
 	setProperty("MbeIpu6Version", kDriverVersion);
@@ -1094,6 +1107,7 @@ void MbeIpu6Cam::stop(IOService *provider) {
 		thread_call_cancel_wait(fWorker);
 	}
 	if (gIpuInst == this) {
+		sysctl_unregister_oid(&sysctl__debug_mbeipu_gc24);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_bayer);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_reprobe);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_fw);
@@ -1790,7 +1804,8 @@ void MbeIpu6Cam::probeSingleCameraLocked(ParsedLink *lnk) {
 	}
 	const int busIdx = lnk->i2cs[sensorI2cIdx].busIdx;
 	const uint8_t sensorAddr = lnk->i2cs[sensorI2cIdx].addr7;
-	const uint32_t mclkHz = lnk->ssdb.mclkspeed ? lnk->ssdb.mclkspeed : 19200000u;
+	uint32_t mclkHz = lnk->ssdb.mclkspeed ? lnk->ssdb.mclkspeed : 19200000u;
+	if (gMbeGc8034Mclk24 && strEq(lnk->hid, "GCTI8034")) mclkHz = 24000000u;
 
 	DwI2cSession i2c;
 	if (!i2c.openBus(busIdx, &fProbeLog)) {
@@ -2446,7 +2461,8 @@ IOReturn MbeIpu6Cam::ucCaptureFrame(uint32_t camId, uint32_t numFrames, uint32_t
 	}
 	const int      busIdx     = lnk.i2cs[sensorI2cIdx].busIdx;
 	const uint8_t  sensorAddr = lnk.i2cs[sensorI2cIdx].addr7;
-	const uint32_t mclkHz     = lnk.ssdb.mclkspeed ? lnk.ssdb.mclkspeed : 19200000u;
+	uint32_t       mclkHz     = lnk.ssdb.mclkspeed ? lnk.ssdb.mclkspeed : 19200000u;
+	if (gMbeGc8034Mclk24 && strEq(lnk.hid, "GCTI8034")) mclkHz = 24000000u;
 	const uint32_t csiPort    = lnk.ssdb.link;
 	const uint32_t nlanes     = lnk.ssdb.lanes ? lnk.ssdb.lanes : 4u;
 	ParsedDsc     *dsc        = &fDsc[lnk.ssdb.controllogicid];
@@ -2611,7 +2627,8 @@ IOReturn MbeIpu6Cam::ucStreamStart(MbeIpu6UserClient *client, uint32_t camId, ui
 	}
 	const int      busIdx     = lnk.i2cs[sensorI2cIdx].busIdx;
 	const uint8_t  sensorAddr = lnk.i2cs[sensorI2cIdx].addr7;
-	const uint32_t mclkHz     = lnk.ssdb.mclkspeed ? lnk.ssdb.mclkspeed : 19200000u;
+	uint32_t       mclkHz     = lnk.ssdb.mclkspeed ? lnk.ssdb.mclkspeed : 19200000u;
+	if (gMbeGc8034Mclk24 && strEq(lnk.hid, "GCTI8034")) mclkHz = 24000000u;
 	const uint32_t csiPort    = lnk.ssdb.link;
 	const uint32_t nlanes     = lnk.ssdb.lanes ? lnk.ssdb.lanes : 4u;
 	const uint8_t  dscId      = lnk.ssdb.controllogicid;
