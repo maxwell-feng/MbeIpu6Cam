@@ -893,8 +893,10 @@ OSDefineMetaClassAndStructors(MbeIpu6UserClient, IOUserClient)
 static MbeIpu6Cam *gIpuInst = nullptr;
 // -1 = auto (per sensor); 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
 static int gMbeBayerOverride = -1;
-// GC8034 only: 1=24MHz (30fps, default), 0=SSDB mclk (19.2MHz, 24fps fallback)
+// GC8034 (rear) only: 1=24MHz (30fps, default), 0=SSDB mclk (19.2MHz, 24fps fallback)
 static int gMbeGc8034Mclk24 = 1;
+// GC5035 (front) only: 1=24MHz (30fps target, default), 0=SSDB mclk (19.2MHz, ~28.8fps fallback)
+static int gMbeGc5035Mclk24 = 1;
 
 // ---- sysctl handlers ----
 static int sysctlIpuInfo(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
@@ -967,6 +969,14 @@ static int sysctlIpuGc24(struct sysctl_oid *oidp, void *, int, struct sysctl_req
 	return 0;
 }
 
+static int sysctlIpuGc5035Clk24(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int val = gMbeGc5035Mclk24;
+	const int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val == 0 || val == 1) gMbeGc5035Mclk24 = val;
+	return 0;
+}
+
 SYSCTL_NODE(_debug, OID_AUTO, mbeipu, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
             "Huawei MateBook E 2023 Intel IPU6EP Camera Driver");
 SYSCTL_PROC(_debug_mbeipu, OID_AUTO, info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -983,6 +993,8 @@ SYSCTL_PROC(_debug_mbeipu, OID_AUTO, bayer, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
             nullptr, 0, sysctlIpuBayer, "I", "Override Bayer order (-1=auto, 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR)");
 SYSCTL_PROC(_debug_mbeipu, OID_AUTO, gc24, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, sysctlIpuGc24, "I", "GC8034 MCLK for next stream: 1=24MHz/30fps (default), 0=19.2MHz/24fps fallback");
+SYSCTL_PROC(_debug_mbeipu, OID_AUTO, gc5035_24, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlIpuGc5035Clk24, "I", "GC5035 MCLK for next stream: 1=24MHz/30fps target (default), 0=19.2MHz fallback");
 
 // ---- Lifecycle ----
 bool MbeIpu6Cam::init(OSDictionary *dict) {
@@ -1064,6 +1076,7 @@ bool MbeIpu6Cam::start(IOService *provider) {
 	sysctl_register_oid(&sysctl__debug_mbeipu_reprobe);
 	sysctl_register_oid(&sysctl__debug_mbeipu_bayer);
 	sysctl_register_oid(&sysctl__debug_mbeipu_gc24);
+	sysctl_register_oid(&sysctl__debug_mbeipu_gc5035_24);
 
 	setProperty("MbeIpu6Phase", "Phase3-LiveStream+ZeroCopyRing");
 	setProperty("MbeIpu6Version", kDriverVersion);
@@ -1107,6 +1120,7 @@ void MbeIpu6Cam::stop(IOService *provider) {
 		thread_call_cancel_wait(fWorker);
 	}
 	if (gIpuInst == this) {
+		sysctl_unregister_oid(&sysctl__debug_mbeipu_gc5035_24);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_gc24);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_bayer);
 		sysctl_unregister_oid(&sysctl__debug_mbeipu_reprobe);
@@ -1665,6 +1679,8 @@ bool MbeIpu6Cam::setDscClockLocked(const char *dscName, uint8_t clkIdx, bool ena
 		                  dscName, clkIdx, enable ? 1u : 0u, freqSel, mclkHz, r,
 		                  static_cast<unsigned long long>(clkPhys),
 		                  regBefore & 0xFFu, regAfter & 0xFFu);
+		CLOG("IMGCLK %s._DSM(idx=%u en=%u freqSel=%u[%uHz]) -> ret=0x%x",
+		     dscName, clkIdx, enable ? 1u : 0u, freqSel, mclkHz, static_cast<unsigned>(r));
 	}
 	OSSafeReleaseNULL(a0);
 	OSSafeReleaseNULL(a1);
@@ -1806,6 +1822,9 @@ void MbeIpu6Cam::probeSingleCameraLocked(ParsedLink *lnk) {
 	const uint8_t sensorAddr = lnk->i2cs[sensorI2cIdx].addr7;
 	// Keep the boot chip-ID probe at the SSDB clock (19.2MHz); capture/live opt into 24MHz.
 	const uint32_t mclkHz = lnk->ssdb.mclkspeed ? lnk->ssdb.mclkspeed : 19200000u;
+	fProbeLog.appendf("  [PROBE MCLK] %s %s -> %uHz freqSel=%u (probe stays SSDB; gc24=%d gc5035_24=%d apply to capture/live)\n",
+	                  lnk->name, lnk->hid, mclkHz, (mclkHz == 24000000u) ? 0u : 1u,
+	                  gMbeGc8034Mclk24, gMbeGc5035Mclk24);
 
 	DwI2cSession i2c;
 	if (!i2c.openBus(busIdx, &fProbeLog)) {
@@ -2019,7 +2038,8 @@ void MbeIpu6Cam::formatInfo(char *buf, size_t len) {
 	         "LNK0 (Rear/GC8034):  found=%d sta=0x%x hid=%s mod=%s csiPort=%u lanes=%u mclk=%u dsc=DSC%u i2c=I2C%d@0x%02x probed=%d chipId=0x%04x ok=%d abrt=0x%x\n"
 	         "LNK1 (Front/GC5035): found=%d sta=0x%x hid=%s mod=%s csiPort=%u lanes=%u mclk=%u dsc=DSC%u i2c=I2C%d@0x%02x vcm=%s probed=%d chipId=0x%04x rev=0x%04x ok=%d auxAck=0x%02x abrt=0x%x\n"
 	         "DSC0: found=%d sta=0x%x imgclk=%u gpios=%u dsmClk=%d | DSC1: found=%d sta=0x%x imgclk=%u gpios=%u dsmClk=%d\n"
-	         "FLM1: found=%d sta=0x%x hid=%s i2c=I2C%d@0x%02x gpios=%u\n",
+	         "FLM1: found=%d sta=0x%x hid=%s i2c=I2C%d@0x%02x gpios=%u\n"
+	         "MCLK cfg: gc24(GC8034)=%d gc5035_24(GC5035)=%d (1=24MHz capture/live, 0=SSDB 19.2MHz; probe always SSDB)\n",
 	         kDriverVersion, fRunDone ? 1 : 0, fRunCount, fAcpiOnly ? 1 : 0,
 	         fIpu6.vid, fIpu6.did, fIpu6.svid, fIpu6.sdid, fIpu6.revId,
 	         static_cast<unsigned long long>(fIpu6.bar0Phys),
@@ -2044,7 +2064,8 @@ void MbeIpu6Cam::formatInfo(char *buf, size_t len) {
 	         fFlm1.found ? 1 : 0, fFlm1.sta, fFlm1.hid,
 	         fFlm1.i2cCount ? static_cast<int>(fFlm1.i2cs[0].busIdx) : -1,
 	         fFlm1.i2cCount ? fFlm1.i2cs[0].addr7 : 0,
-	         fFlm1.gpioCount);
+	         fFlm1.gpioCount,
+	         gMbeGc8034Mclk24, gMbeGc5035Mclk24);
 	IOLockUnlock(fLock);
 }
 
@@ -2223,9 +2244,9 @@ bool MbeIpu6Cam::initSensorForCaptureLocked(DwI2cSession *i2c, uint32_t camId, u
 		return true;
 	}
 	if (strEq(fLnk[camId].hid, "GCTI5035")) {
-		// Front: GalaxyCore GC5035 (2592x1944 @30fps, 2 lanes, MCLK 19.2 MHz)
-		// Use only the 19.2 MHz table: it is the complete power-on/PLL/analog/
-		// MIPI sequence for this module (SSDB reports mclk=19200000).
+		// Front: GalaxyCore GC5035 (2592x1944, 2 lanes; 24MHz=30fps default, 19.2MHz=~28.8fps fallback)
+		// Use only this table: it is the complete power-on/PLL/analog/MIPI sequence
+		// for this module (PLL/mode timing configured for 24MHz XCLK; SSDB reports 19200000).
 		if (!i2c->writeGcTable(sensorAddr, mbeipu::kGc5035Mode2592x1944,
 		                       sizeof(mbeipu::kGc5035Mode2592x1944) / sizeof(mbeipu::kGc5035Mode2592x1944[0]), &failIdx)) {
 			log->appendf("  [SENSOR GC5035] mode table failed at idx=%u (abrt=0x%x)\n",
@@ -2461,11 +2482,16 @@ IOReturn MbeIpu6Cam::ucCaptureFrame(uint32_t camId, uint32_t numFrames, uint32_t
 	}
 	const int      busIdx     = lnk.i2cs[sensorI2cIdx].busIdx;
 	const uint8_t  sensorAddr = lnk.i2cs[sensorI2cIdx].addr7;
-	uint32_t       mclkHz     = lnk.ssdb.mclkspeed ? lnk.ssdb.mclkspeed : 19200000u;
+	const uint32_t ssdbMclkHz = lnk.ssdb.mclkspeed ? lnk.ssdb.mclkspeed : 19200000u;
+	uint32_t       mclkHz     = ssdbMclkHz;
 	if (gMbeGc8034Mclk24 && strEq(lnk.hid, "GCTI8034")) mclkHz = 24000000u;
+	if (gMbeGc5035Mclk24 && strEq(lnk.hid, "GCTI5035")) mclkHz = 24000000u;
 	const uint32_t csiPort    = lnk.ssdb.link;
 	const uint32_t nlanes     = lnk.ssdb.lanes ? lnk.ssdb.lanes : 4u;
 	ParsedDsc     *dsc        = &fDsc[lnk.ssdb.controllogicid];
+	log->appendf("  [MCLK] cam=%u %s ssdb=%uHz -> mclk=%uHz freqSel=%u (gc24=%d gc5035_24=%d)\n",
+	             camId, lnk.hid, ssdbMclkHz, mclkHz, (mclkHz == 24000000u) ? 0u : 1u,
+	             gMbeGc8034Mclk24, gMbeGc5035Mclk24);
 
 	uint32_t width = 0, height = 0;
 	if (strEq(lnk.hid, "GCTI8034")) {
@@ -2543,6 +2569,8 @@ IOReturn MbeIpu6Cam::ucCaptureFrame(uint32_t camId, uint32_t numFrames, uint32_t
 	     out->sofCount, out->eofCount, out->csiErrorMask,
 	     out->sampleMin, out->sampleMax, out->sampleMean, out->nonZeroPixels,
 	     out->captureStage, out->captureError);
+	CLOG("Capture cam=%u mclk=%uHz freqSel=%u (gc24=%d gc5035_24=%d)",
+	     camId, mclkHz, (mclkHz == 24000000u) ? 0u : 1u, gMbeGc8034Mclk24, gMbeGc5035Mclk24);
 
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
@@ -2627,11 +2655,16 @@ IOReturn MbeIpu6Cam::ucStreamStart(MbeIpu6UserClient *client, uint32_t camId, ui
 	}
 	const int      busIdx     = lnk.i2cs[sensorI2cIdx].busIdx;
 	const uint8_t  sensorAddr = lnk.i2cs[sensorI2cIdx].addr7;
-	uint32_t       mclkHz     = lnk.ssdb.mclkspeed ? lnk.ssdb.mclkspeed : 19200000u;
+	const uint32_t ssdbMclkHz = lnk.ssdb.mclkspeed ? lnk.ssdb.mclkspeed : 19200000u;
+	uint32_t       mclkHz     = ssdbMclkHz;
 	if (gMbeGc8034Mclk24 && strEq(lnk.hid, "GCTI8034")) mclkHz = 24000000u;
+	if (gMbeGc5035Mclk24 && strEq(lnk.hid, "GCTI5035")) mclkHz = 24000000u;
 	const uint32_t csiPort    = lnk.ssdb.link;
 	const uint32_t nlanes     = lnk.ssdb.lanes ? lnk.ssdb.lanes : 4u;
 	const uint8_t  dscId      = lnk.ssdb.controllogicid;
+	fFw.logBuf()->appendf("  [MCLK] cam=%u %s ssdb=%uHz -> mclk=%uHz freqSel=%u (gc24=%d gc5035_24=%d)\n",
+	                      camId, lnk.hid, ssdbMclkHz, mclkHz, (mclkHz == 24000000u) ? 0u : 1u,
+	                      gMbeGc8034Mclk24, gMbeGc5035Mclk24);
 
 	uint32_t width = 0, height = 0;
 	if (strEq(lnk.hid, "GCTI8034")) {
@@ -2705,8 +2738,9 @@ IOReturn MbeIpu6Cam::ucStreamStart(MbeIpu6UserClient *client, uint32_t camId, ui
 	out->stage      = 799;
 	out->error      = 0;
 
-	CLOG("Live stream STARTED cam=%u (%ux%u, port=%u, slots=%u, mapBytes=%u)",
-	     camId, width, height, csiPort, out->numSlots, out->mapBytes);
+	CLOG("Live stream STARTED cam=%u (%ux%u, port=%u, slots=%u, mapBytes=%u, mclk=%uHz, dscFreqSel=%u, gc24=%d, gc5035_24=%d)",
+	     camId, width, height, csiPort, out->numSlots, out->mapBytes,
+	     mclkHz, (mclkHz == 24000000u) ? 0u : 1u, gMbeGc8034Mclk24, gMbeGc5035Mclk24);
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
